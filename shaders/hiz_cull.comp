@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "hierarchy_visibility.glsl"
+
+layout(local_size_x = 64) in;
+layout(set = 1, binding = 0) uniform sampler2D depthPyramid;
+layout(push_constant) uniform CullParams {
+    mat4 viewProjection;
+    uvec4 options;
+    float boundsPadding;
+    uint hierarchy;
+    uvec2 nodeRange;
+} params;
+
+bool rejectsBounds(vec3 lo, vec3 hi)
+{
+    vec2 minimum = vec2(1e30);
+    vec2 maximum = vec2(-1e30);
+    float nearest = 1.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        vec3 corner = mix(lo - params.boundsPadding, hi + params.boundsPadding,
+                          vec3(float(i & 1u), float((i >> 1u) & 1u), float((i >> 2u) & 1u)));
+        vec4 clip = params.viewProjection * vec4(corner, 1);
+        if (clip.w <= 0.0 || clip.z <= 0.0) return false;
+        vec3 projected = clip.xyz / clip.w;
+        vec2 uv = projected.xy * 0.5 + 0.5;
+        minimum = min(minimum, uv);
+        maximum = max(maximum, uv);
+        nearest = min(nearest, projected.z);
+    }
+    if (any(lessThan(maximum, vec2(0))) || any(greaterThan(minimum, vec2(1)))) return false;
+    vec2 margin = 1.0 / vec2(textureSize(depthPyramid, 0));
+    minimum = clamp(minimum - margin, 0.0, 1.0);
+    maximum = clamp(maximum + margin, 0.0, 1.0);
+    int mip = 0;
+    ivec2 first;
+    ivec2 last;
+    for (;;) {
+        ivec2 size = textureSize(depthPyramid, mip);
+        first = clamp(ivec2(floor(minimum * vec2(size))), ivec2(0), size - 1);
+        last = clamp(ivec2(floor(maximum * vec2(size))), ivec2(0), size - 1);
+        if (all(lessThanEqual(last - first, ivec2(1))) || mip + 1 >= int(params.options.y)) break;
+        ++mip;
+    }
+    for (int refinement = 0; refinement < 3; ++refinement) {
+        ivec2 size = textureSize(depthPyramid, mip);
+        first = clamp(ivec2(floor(minimum * vec2(size))), ivec2(0), size - 1);
+        last = clamp(ivec2(floor(maximum * vec2(size))), ivec2(0), size - 1);
+        if (any(greaterThan(last - first, ivec2(7)))) break;
+        float farthest = 0.0;
+        for (int y = first.y; y <= last.y; ++y)
+            for (int x = first.x; x <= last.x; ++x)
+                farthest = max(farthest, texelFetch(depthPyramid, ivec2(x, y), mip).r);
+        if (nearest > farthest + 0.0001) return true;
+        if (mip == 0) break;
+        --mip;
+    }
+    return false;
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (params.nodeRange.y != 0u) {
+        if (id < params.nodeRange.y) classifyParent(params.nodeRange.x + id);
+        return;
+    }
+    if (id >= params.options.x || draws[id].indexCount == 0u) return;
+    ClusterInfo cluster = clusters[id];
+    if (params.hierarchy != 0u && groupRejected(cluster)) {
+        atomicAdd(stats.occlusionTestsSkipped, 1u);
+    } else if (!rejectsBounds(cluster.boundsMin.xyz, cluster.boundsMax.xyz)) {
+        return;
+    }
+    uint triangles = draws[id].indexCount / 3u;
+    draws[id].indexCount = 0u;
+    atomicAdd(stats.selectedClusters, 0xffffffffu);
+    atomicAdd(stats.selectedTriangles, 0u - triangles);
+    atomicAdd(stats.levels[cluster.geometry.w], 0xffffffffu);
+    atomicAdd(stats.occluded, 1u);
+}

@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D sourceDepth;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D targetDepth;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(targetDepth);
+    if (any(greaterThanEqual(pixel, size))) return;
+    ivec2 sourceSize = textureSize(sourceDepth, 0);
+    ivec2 first = pixel * sourceSize / size;
+    ivec2 end = ((pixel + 1) * sourceSize + size - 1) / size;
+    float farthest = 0.0;
+    for (int y = first.y; y < end.y; ++y)
+        for (int x = first.x; x < end.x; ++x)
+            farthest = max(farthest, texelFetch(sourceDepth, ivec2(x, y), 0).r);
+    imageStore(targetDepth, pixel, vec4(farthest));
+}

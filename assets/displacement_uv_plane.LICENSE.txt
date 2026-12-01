@@ -1,0 +1,4 @@
+Derived from displacement_plane.obj (Adobe Lagrange Test Data, CC0).
+Source: https://github.com/adobe/lagrange-test-data/blob/main/open/core/simple/plane-tri.obj
+Added planar UV coordinates; original positions and triangle connectivity unchanged.
+The paired displacement_height.png is generated in this project from a bounded cosine height function.
