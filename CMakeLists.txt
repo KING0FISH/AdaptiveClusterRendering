@@ -41,6 +41,7 @@ set(SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders/$<CONFIG>")
 set(SHADER_INCLUDES
     shaders/lod_data.glsl shaders/shadow.glsl
     shaders/displacement.glsl shaders/hierarchy_visibility.glsl)
+set(SHADER_SOURCES ${SHADER_INCLUDES})
 foreach(shader IN ITEMS
     mesh.vert mesh.frag mesh.tesc mesh.tese
     lod_select.comp bounds.vert bounds.frag depth.vert
@@ -54,32 +55,35 @@ foreach(shader IN ITEMS
         DEPENDS "${source}" ${SHADER_INCLUDES} Vulkan::glslc
         VERBATIM)
     list(APPEND COMPILED_SHADERS "${output}")
+    list(APPEND SHADER_SOURCES "${source}")
 endforeach()
+
+file(GLOB PROJECT_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+set_source_files_properties(${SHADER_SOURCES} PROPERTIES HEADER_FILE_ONLY TRUE)
+source_group("Header Files" FILES ${PROJECT_HEADERS})
+source_group("Shaders" FILES ${SHADER_SOURCES})
+source_group("Shaders\\Generated" REGULAR_EXPRESSION "[.]inc$")
 
 add_executable(AdaptiveClusterRendering
     src/ClusterBuilder.cpp
-    src/ClusterGrouping.cpp
-    src/DemoViews.cpp
     src/GpuLodSelection.cpp
     src/HeightMap.cpp
     src/HiZOcclusion.cpp
     src/LodBuilder.cpp
-    src/MeshHierarchy.cpp
     src/MeshSimplifier.cpp
     src/MeshSource.cpp
     src/ModelLoader.cpp
-    src/ObjLoader.cpp
     src/OrbitCamera.cpp
     src/SceneData.cpp
     src/ShadowMap.cpp
-    src/TeamScene.cpp
-    src/TeamViewerPanel.cpp
+    src/SceneBuilder.cpp
+    src/ViewerPanel.cpp
     src/Viewer.cpp
-    src/ViewerUiStyle.cpp
     src/VulkanRenderer.cpp
-    src/gltf_loader.cpp
     src/main.cpp
     src/tiny_gltf_v3.c
+    ${PROJECT_HEADERS}
+    ${SHADER_SOURCES}
     ${COMPILED_SHADERS}
 )
 target_include_directories(AdaptiveClusterRendering PRIVATE src "${SHADER_OUTPUT_DIR}")

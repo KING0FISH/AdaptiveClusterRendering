@@ -1,6 +1,7 @@
 #pragma once
 
-#include "LodBuilder.h"
+#include "MeshSource.h"
+#include "VulkanHelpers.h"
 #include "OrbitCamera.h"
 
 #include <vulkan/vulkan.h>
@@ -78,8 +79,6 @@ struct PackedLodScene {
     glm::vec4 modelCenterRadius{0.0f};
 };
 
-PackedLodScene packLodScene(const LodHierarchy& hierarchy);
-
 class GpuLodSelection {
 public:
     GpuLodSelection() = default;
@@ -91,27 +90,19 @@ public:
     void initialize(VkPhysicalDevice gpu, VkDevice device, VkDescriptorSetLayout sharedLayout = VK_NULL_HANDLE);
     void upload(const PackedLodScene& scene);
     void record(VkCommandBuffer commands, const CameraView& camera, const LodSettings& settings);
+    void draw(VkCommandBuffer commands, uint32_t maxDrawCount) const;
     // Both visibility shaders end their push constants with the same traversal parameters.
     void dispatchVisibility(VkCommandBuffer commands, VkPipelineLayout layout, uint32_t pushOffset,
                             bool hierarchy, float boundsPadding) const;
     void readStats();
     VkDescriptorSetLayout descriptorLayout() const { return descriptorLayout_; }
     VkDescriptorSet descriptorSet() const { return descriptorSet_; }
-    VkBuffer indirectBuffer() const { return buffers_[2].handle; }
     uint32_t commandCount() const { return clusterCount_; }
+    uint32_t levelCount() const { return levelCount_; }
     const LodStats& stats() const { return stats_; }
     bool hasResult() const { return hasResult_; }
 
 private:
-    struct Buffer {
-        VkBuffer handle = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        void* mapped = nullptr;
-    };
-
-    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage);
-    void destroyBuffer(Buffer& buffer);
-
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout descriptorLayout_ = VK_NULL_HANDLE;
@@ -119,7 +110,7 @@ private:
     VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
-    std::array<Buffer, 4> buffers_{};
+    std::array<vkutil::Buffer, 4> buffers_{};
     glm::vec4 centerRadius_{};
     uint32_t clusterCount_ = 0;
     uint32_t levelCount_ = 0;

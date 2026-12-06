@@ -1,3 +1,4 @@
+#include "VulkanHelpers.h"
 #include "HeightMap.h"
 
 #include <cstring>
@@ -14,10 +15,8 @@
 #endif
 
 namespace {
-void check(VkResult result, const char* operation)
-{
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string(operation) + " failed.");
-}
+
+using vkutil::check;
 }
 
 HeightMap::~HeightMap()
@@ -30,23 +29,6 @@ HeightMap::~HeightMap()
     vkDestroySampler(device_, sampler_, nullptr);
     vkDestroyDescriptorSetLayout(device_, layout_, nullptr);
     vkDestroyCommandPool(device_, commands_, nullptr);
-}
-
-VkDeviceMemory HeightMap::allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags flags)
-{
-    VkPhysicalDeviceMemoryProperties properties;
-    vkGetPhysicalDeviceMemoryProperties(gpu_, &properties);
-    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
-        if ((requirements.memoryTypeBits & (1u << i)) && (properties.memoryTypes[i].propertyFlags & flags) == flags) {
-            VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            info.allocationSize = requirements.size;
-            info.memoryTypeIndex = i;
-            VkDeviceMemory memory;
-            check(vkAllocateMemory(device_, &info, nullptr, &memory), "Allocate height map memory");
-            return memory;
-        }
-    }
-    throw std::runtime_error("No suitable height map memory.");
 }
 
 void HeightMap::initialize(VkPhysicalDevice gpu, VkDevice device, VkQueue queue, uint32_t family)
@@ -125,13 +107,11 @@ void HeightMap::upload(const unsigned char* pixels, uint32_t width, uint32_t hei
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkBuffer staging = VK_NULL_HANDLE;
-    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+    vkutil::Buffer staging;
     VkCommandBuffer command = VK_NULL_HANDLE;
     auto release = [&] {
         if (command) vkFreeCommandBuffers(device_, commands_, 1, &command);
-        vkDestroyBuffer(device_, staging, nullptr);
-        vkFreeMemory(device_, stagingMemory, nullptr);
+        vkutil::destroyBuffer(device_, staging);
         vkDestroyImageView(device_, view, nullptr);
         vkDestroyImage(device_, image, nullptr);
         vkFreeMemory(device_, memory, nullptr);
@@ -148,7 +128,7 @@ void HeightMap::upload(const unsigned char* pixels, uint32_t width, uint32_t hei
         check(vkCreateImage(device_, &info, nullptr, &image), "Create height image");
         VkMemoryRequirements requirements;
         vkGetImageMemoryRequirements(device_, image, &requirements);
-        memory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        memory = vkutil::allocateMemory(gpu_, device_, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkBindImageMemory(device_, image, memory, 0), "Bind height image");
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         viewInfo.image = image;
@@ -156,17 +136,10 @@ void HeightMap::upload(const unsigned char* pixels, uint32_t width, uint32_t hei
         viewInfo.format = info.format;
         viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(device_, &viewInfo, nullptr, &view), "Create height image view");
-        VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        buffer.size = VkDeviceSize(width) * height;
-        buffer.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        check(vkCreateBuffer(device_, &buffer, nullptr, &staging), "Create height staging buffer");
-        vkGetBufferMemoryRequirements(device_, staging, &requirements);
-        stagingMemory = allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        check(vkBindBufferMemory(device_, staging, stagingMemory, 0), "Bind height staging buffer");
-        void* mapped;
-        check(vkMapMemory(device_, stagingMemory, 0, buffer.size, 0, &mapped), "Map height pixels");
-        std::memcpy(mapped, pixels, size_t(buffer.size));
-        vkUnmapMemory(device_, stagingMemory);
+        const VkDeviceSize size = VkDeviceSize(width) * height;
+        staging = vkutil::createBuffer(gpu_, device_, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+        std::memcpy(staging.mapped, pixels, size_t(size));
         VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocation.commandPool = commands_;
         allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -186,7 +159,7 @@ void HeightMap::upload(const unsigned char* pixels, uint32_t width, uint32_t hei
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = info.extent;
-        vkCmdCopyBufferToImage(command, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(command, staging.handle, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         barrier.oldLayout = barrier.newLayout;
         barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

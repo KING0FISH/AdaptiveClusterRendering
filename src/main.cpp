@@ -2,7 +2,7 @@
 #include <GLFW/glfw3.h>
 
 #include "MeshSource.h"
-#include "TeamScene.h"
+#include "SceneBuilder.h"
 #include "Viewer.h"
 
 #include <algorithm>
@@ -121,7 +121,7 @@ int main(int argc, char** argv)
 {
     if (argc == 4 && std::filesystem::path(argv[1]) == "--save-acr") {
         try {
-            const auto scene = openTeamScene(argv[2], 8);
+            const auto scene = openScene(argv[2], 8);
             const auto saved = saveSceneVerified(argv[3], scene);
             std::cout << "Saved " << saved.path.u8string() << " (" << saved.fileBytes << " bytes, "
                       << "LOD levels " << std::max<size_t>(1, scene.hierarchy.levels.size()) << ")\n";
@@ -162,12 +162,12 @@ int main(int argc, char** argv)
         }
     } else {
         try {
-            const auto suzanne = std::filesystem::absolute(argv[0]).parent_path() / "assets" / "suzanne.obj";
+            const auto assets = std::filesystem::absolute(argv[0]).parent_path() / "assets";
             if (useCube) {
-                exitCode = runViewer(buildTeamScene(makeCube(), 0.5f, 1), "Cube", suzanne.parent_path());
+                exitCode = runViewer(buildSceneLods(makeCube(), 0.5f, 1), "Cube", assets);
             } else {
-                const auto path = loadFile ? argument : suzanne;
-                exitCode = runViewer(openTeamScene(path), path.filename().u8string(), suzanne.parent_path());
+                const auto path = loadFile ? argument : assets / "armadillo.acr";
+                exitCode = runViewer(openScene(path, loadFile ? 1 : 4), path.filename().u8string(), assets);
             }
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

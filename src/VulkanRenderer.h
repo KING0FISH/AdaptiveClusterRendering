@@ -2,13 +2,13 @@
 
 #include "GpuLodSelection.h"
 #include "Tessellation.h"
+#include "VulkanHelpers.h"
 
 #include <vulkan/vulkan.h>
 
 #include <array>
 #include <memory>
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,7 +23,7 @@ class ShadowMap;
 class HeightMap;
 struct ShadowSettings;
 
-struct TeamGpuTimings {
+struct GpuTimings {
     enum Pass : uint32_t { Shadow, Selection, DepthPyramid, Occlusion, Main, PassCount };
     std::optional<double> frameMs;
     std::array<std::optional<double>, PassCount> passMs{};
@@ -50,21 +50,13 @@ public:
     bool supportsTessellation() const { return tessellationSupported_; }
     uint64_t renderedTriangles() const { return renderedTriangles_; }
     bool supportsGpuTiming() const { return timestampPool_ != VK_NULL_HANDLE; }
-    const TeamGpuTimings& gpuTimings() const { return timings_; }
+    const GpuTimings& gpuTimings() const { return timings_; }
     const std::string& gpuName() const { return gpuName_; }
     VkExtent2D framebufferExtent() const { return extent_; }
     void loadHeightMap(const std::filesystem::path& path);
     const HeightMap& heightMap() const { return *heightMap_; }
 
 private:
-    // The GPU regression reads the actual color/depth attachments before presentation.
-    friend class TeamFrameProbe;
-    std::function<void(VkCommandBuffer, VkImage)> captureFrame_;
-    struct Buffer {
-        VkBuffer handle = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-    };
-
     struct SwapchainImage {
         VkImage image = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
@@ -75,23 +67,26 @@ private:
     void createInstance();
     void createDevice();
     void createFrameResources();
-    void markPassEnd(TeamGpuTimings::Pass pass);
+    void markPassEnd(GpuTimings::Pass pass);
     void readGpuTimings();
-    Buffer createMeshBuffer(const MeshSource& mesh);
-    VkDeviceMemory allocateMemory(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags properties);
-    void createBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties);
-    void destroyBuffer(const Buffer& buffer);
+    vkutil::Buffer createMeshBuffer(const MeshSource& mesh);
     void selectDepthFormat();
     void createDepthResources();
     void recreateSwapchain(int width, int height);
     void createRenderPass();
     void createPipeline();
+    void destroyPipelines();
     void destroySwapchain();
     void initializeUi(uint32_t minImageCount, uint32_t imageCount);
     void shutdownUi();
     void recordDraw(uint32_t imageIndex, const OrbitCamera& camera, const LodSettings& lod,
                     MeshColorMode colorMode, bool wireframe, const ShadowSettings& shadow,
                     const TessellationSettings& tessellation, ImDrawData* ui);
+    void selectGeometry(const CameraView& view, const LodSettings& lod, const ShadowSettings& shadow,
+                        const TessellationSettings& tessellation);
+    void drawMainPass(uint32_t imageIndex, const CameraView& view, const LodSettings& lod,
+                      MeshColorMode colorMode, bool wireframe, const ShadowSettings& shadow,
+                      const TessellationSettings& tessellation, ImDrawData* ui);
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT debugMessenger_ = VK_NULL_HANDLE;
@@ -125,8 +120,8 @@ private:
     uint32_t timestampValidBits_ = 0;
     double timestampPeriodNs_ = 0;
     uint32_t timestampCount_ = 0;
-    std::array<uint32_t, TeamGpuTimings::PassCount> passEndQueries_{};
-    TeamGpuTimings timings_;
+    std::array<uint32_t, GpuTimings::PassCount> passEndQueries_{};
+    GpuTimings timings_;
     std::string gpuName_;
     uint32_t uiImageCount_ = 0;
     uint32_t uiMinImageCount_ = 0;
@@ -139,7 +134,7 @@ private:
     VkDeviceMemory depthMemory_ = VK_NULL_HANDLE;
     VkImageView depthView_ = VK_NULL_HANDLE;
 
-    Buffer meshBuffer_;
+    vkutil::Buffer meshBuffer_;
     std::unique_ptr<GpuLodSelection> lodSelection_;
     VkDescriptorSetLayout selectionLayout_ = VK_NULL_HANDLE;
     std::unique_ptr<HiZOcclusion> hiZ_;

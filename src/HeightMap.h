@@ -6,6 +6,9 @@
 
 class HeightMap {
 public:
+    HeightMap() = default;
+    HeightMap(const HeightMap&) = delete;
+    HeightMap& operator=(const HeightMap&) = delete;
     ~HeightMap();
     void initialize(VkPhysicalDevice gpu, VkDevice device, VkQueue queue, uint32_t family);
     void load(const std::filesystem::path& path);
@@ -17,7 +20,6 @@ public:
 
 private:
     void upload(const unsigned char* pixels, uint32_t width, uint32_t height);
-    VkDeviceMemory allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags flags);
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;

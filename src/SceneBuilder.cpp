@@ -1,6 +1,7 @@
-#include "TeamScene.h"
-#include "ClusterGrouping.h"
+#include "ClusterBuilder.h"
+#include "SceneBuilder.h"
 #include "ModelLoader.h"
+#include "LodBuilder.h"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -12,76 +13,73 @@
 #include <utility>
 
 namespace {
-SceneData sceneFromHierarchy(const LodHierarchy& hierarchy, const PackedLodScene& packed)
+SceneData sceneFromHierarchy(const LodHierarchy& hierarchy)
 {
+    if (hierarchy.levels.empty() || hierarchy.levels.size() > 8 || hierarchy.nodes.empty()) {
+        throw std::invalid_argument("A scene requires one to eight nonempty LOD levels.");
+    }
     const auto count = [](size_t n) {
-        if (n > UINT32_MAX) throw std::runtime_error("Scene exceeds ACR addressing.");
+        if (n > UINT32_MAX) throw std::overflow_error("Scene exceeds ACR addressing.");
         return static_cast<uint32_t>(n);
     };
-    const auto check = [](bool ok) {
-        if (!ok) throw std::runtime_error("LOD hierarchy and packed geometry disagree.");
-    };
-    check(!hierarchy.levels.empty() && hierarchy.levels.size() == packed.levelCount &&
-          hierarchy.nodes.size() == packed.nodes.size());
-    count(packed.mesh.vertices.size());
-    count(packed.mesh.indices.size());
-    count(packed.clusters.size());
     SceneData scene;
-    auto& out = scene.hierarchy;
-    out.levelVertexAttributes = true;
-    scene.mesh.vertices.reserve(packed.mesh.vertices.size());
-    for (const auto& v : packed.mesh.vertices) scene.mesh.vertices.push_back({v.position, v.normal, v.texcoord});
-    scene.mesh.indices = hierarchy.levels.front().mesh.indices; // original OBJ triangle order
-    size_t firstIndex = 0, firstCluster = 0;
+    auto& stored = scene.hierarchy;
+    stored.levelVertexAttributes = true;
+    scene.mesh.indices = hierarchy.levels.front().mesh.indices;
+    size_t firstIndex = 0;
+    size_t firstCluster = 0;
     for (const auto& level : hierarchy.levels) {
-        const auto levelId = count(out.levels.size());
-        const auto& data = level.dataset;
-        check(level.mesh.vertices.size() == level.mesh.positionIds.size() &&
-              data.indices.size() <= packed.mesh.indices.size() - firstIndex &&
-              data.clusters.size() <= packed.clusters.size() - firstCluster);
-        auto& dst = levelId ? out.coarse : scene.dataset;
-        const auto begin = packed.mesh.indices.begin() + firstIndex;
-        dst.indices.insert(dst.indices.end(), begin, begin + data.indices.size());
+        const auto vertexOffset = count(scene.mesh.vertices.size());
+        count(scene.mesh.vertices.size() + level.mesh.vertices.size());
+        count(firstIndex + level.dataset.indices.size());
+        count(firstCluster + level.dataset.clusters.size());
+        scene.mesh.vertices.insert(scene.mesh.vertices.end(), level.mesh.vertices.begin(), level.mesh.vertices.end());
         scene.mesh.positionIds.insert(scene.mesh.positionIds.end(), level.mesh.positionIds.begin(), level.mesh.positionIds.end());
-        out.levels.push_back({count(out.nodes.size()), count(level.nodes.size()), count(firstCluster), count(data.clusters.size()),
-                              count(firstIndex), count(data.indices.size()), 0});
-        for (const auto& cluster : data.clusters) {
-            const auto& address = packed.clusters.at(firstCluster++).geometry;
-            check(address.w == levelId && address.x == firstIndex + cluster.firstIndex && address.y == cluster.indexCount);
-            dst.clusters.push_back({address.x, address.y, cluster.boundsMin, cluster.boundsMax});
+        auto& dataset = stored.levels.empty() ? scene.dataset : stored.coarse;
+        for (uint32_t index : level.dataset.indices) dataset.indices.push_back(vertexOffset + index);
+        for (const auto& cluster : level.dataset.clusters) {
+            dataset.clusters.push_back({count(firstIndex + cluster.firstIndex), cluster.indexCount,
+                                       cluster.boundsMin, cluster.boundsMax});
         }
-        for (auto id : level.nodes) {
-            check(id == out.nodes.size());
+        stored.levels.push_back({count(stored.nodes.size()), count(level.nodes.size()),
+                                count(firstCluster), count(level.dataset.clusters.size()),
+                                count(firstIndex), count(level.dataset.indices.size()), 0});
+        for (uint32_t id : level.nodes) {
+            if (id != stored.nodes.size()) throw std::invalid_argument("LOD nodes must be stored in level order.");
             const auto& node = hierarchy.nodes.at(id);
-            const auto& links = packed.nodes.at(id).links;
-            check(links.w == levelId && links.y == out.levels.back().firstCluster + node.firstCluster &&
-                  links.z == node.clusterCount);
-            out.nodes.push_back({node.boundsMin, node.error, node.boundsMax, links.x, links.y, links.z,
-                                 count(out.children.size()), count(node.children.size())});
-            out.children.insert(out.children.end(), node.children.begin(), node.children.end());
+            stored.nodes.push_back({node.boundsMin, node.error, node.boundsMax, kNoParent,
+                                    count(firstCluster + node.firstCluster), node.clusterCount,
+                                    count(stored.children.size()), count(node.children.size())});
+            stored.children.insert(stored.children.end(), node.children.begin(), node.children.end());
         }
-        firstIndex += data.indices.size();
+        firstIndex += level.dataset.indices.size();
+        firstCluster += level.dataset.clusters.size();
     }
-    check(firstIndex == packed.mesh.indices.size() && firstCluster == packed.clusters.size() &&
-          out.nodes.size() == packed.nodes.size());
+    for (uint32_t parent = 0; parent < hierarchy.nodes.size(); ++parent) {
+        for (uint32_t child : hierarchy.nodes[parent].children) {
+            auto& node = stored.nodes.at(child);
+            if (node.parent != kNoParent) throw std::invalid_argument("A LOD node has multiple parents.");
+            node.parent = parent;
+        }
+    }
     validateScene(scene);
     return scene;
 }
 }
 
-SceneData buildTeamScene(MeshSource mesh, float keepRatio, uint32_t maxLevels)
+SceneData buildSceneLods(MeshSource mesh, float keepRatio, uint32_t maxLevels)
 {
     const auto hierarchy = buildLodHierarchy(std::move(mesh), keepRatio, maxLevels);
-    return sceneFromHierarchy(hierarchy, packLodScene(hierarchy));
+    return sceneFromHierarchy(hierarchy);
 }
 
-SceneData openTeamScene(const std::filesystem::path& path, uint32_t importLevels)
+SceneData openScene(const std::filesystem::path& path, uint32_t importLevels)
 {
     auto extension = path.extension().u8string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (extension == ".acr") return loadScene(path);
-    return buildTeamScene(loadModel(path), 0.5f, importLevels);
+    return buildSceneLods(loadModel(path), 0.5f, importLevels);
 }
 
 namespace {
@@ -89,7 +87,7 @@ size_t baseVertexCount(const SceneData& scene)
 {
     const auto& h = scene.hierarchy;
     if (!h.levelVertexAttributes || h.coarse.indices.empty()) return scene.mesh.vertices.size();
-    // The team's packed levels append their vertices after the full source array,
+    // Packed levels append their vertices after the full source array,
     // including unreferenced source vertices. Earlier v2 files can share vertices.
     const auto coarseBegin = *std::min_element(h.coarse.indices.begin(), h.coarse.indices.end());
     const auto lastBase = *std::max_element(scene.mesh.indices.begin(), scene.mesh.indices.end());
@@ -97,7 +95,7 @@ size_t baseVertexCount(const SceneData& scene)
 }
 }
 
-MeshSource teamSourceMesh(const SceneData& scene)
+MeshSource sourceMesh(const SceneData& scene)
 {
     const size_t count = baseVertexCount(scene);
     MeshSource mesh;
@@ -131,7 +129,7 @@ void restoreRootGroups(const SceneData& scene, PackedLodScene& packed, const Acr
 }
 }
 
-PackedLodScene packTeamScene(const SceneData& scene)
+PackedLodScene packScene(const SceneData& scene)
 {
     const auto& hierarchy = scene.hierarchy;
     if (hierarchy.levels.size() > 8)

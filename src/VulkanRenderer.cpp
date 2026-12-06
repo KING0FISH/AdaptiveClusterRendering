@@ -1,3 +1,4 @@
+#include "VulkanHelpers.h"
 #include "VulkanRenderer.h"
 #include "HeightMap.h"
 
@@ -23,6 +24,8 @@
 #include <type_traits>
 
 namespace {
+
+using vkutil::check;
 
 constexpr uint32_t kVulkanVersion = VK_API_VERSION_1_2;
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
@@ -56,14 +59,6 @@ constexpr uint32_t kTessellationEvaluationShader[] = {
 #include "mesh.tese.inc"
 };
 
-void check(VkResult result, const char* operation)
-{
-    if (result != VK_SUCCESS) {
-        const std::string message = std::string(operation) + " failed (VkResult " + std::to_string(result) + ")";
-        throw std::runtime_error(message);
-    }
-}
-
 VKAPI_ATTR VkBool32 VKAPI_CALL printValidationMessage(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
     const VkDebugUtilsMessengerCallbackDataEXT* message, void*)
@@ -71,17 +66,6 @@ VKAPI_ATTR VkBool32 VKAPI_CALL printValidationMessage(
     const char* level = severity == VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning";
     std::cerr << "Vulkan validation " << level << ": " << message->pMessage << '\n';
     return VK_FALSE;
-}
-
-VkShaderModule createShaderModule(VkDevice device, const uint32_t* code, size_t size)
-{
-    VkShaderModuleCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    info.codeSize = size;
-    info.pCode = code;
-    VkShaderModule shader = VK_NULL_HANDLE;
-    check(vkCreateShaderModule(device, &info, nullptr, &shader), "vkCreateShaderModule");
-    return shader;
 }
 
 } // namespace
@@ -105,12 +89,7 @@ VulkanRenderer::~VulkanRenderer()
         hiZ_.reset();
         shutdownUi();
         destroySwapchain();
-        vkDestroyPipeline(device_, pipeline_, nullptr);
-        vkDestroyPipeline(device_, wireframePipeline_, nullptr);
-        vkDestroyPipeline(device_, boundsPipeline_, nullptr);
-        vkDestroyPipeline(device_, groundPipeline_, nullptr);
-        vkDestroyPipeline(device_, tessellationPipeline_, nullptr);
-        vkDestroyPipeline(device_, tessellationWireframePipeline_, nullptr);
+        destroyPipelines();
         vkDestroyQueryPool(device_, triangleQuery_, nullptr);
         vkDestroyQueryPool(device_, timestampPool_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
@@ -122,7 +101,7 @@ VulkanRenderer::~VulkanRenderer()
         vkDestroyFence(device_, frameFence_, nullptr);
         vkDestroySemaphore(device_, imageAvailable_, nullptr);
         vkDestroyCommandPool(device_, commandPool_, nullptr);
-        destroyBuffer(meshBuffer_);
+        vkutil::destroyBuffer(device_, meshBuffer_);
         vkDestroyDevice(device_, nullptr);
     }
     if (surface_ != VK_NULL_HANDLE) {
@@ -190,7 +169,7 @@ bool VulkanRenderer::prepareFrame(GLFWwindow* window)
     return true;
 }
 
-void VulkanRenderer::markPassEnd(TeamGpuTimings::Pass pass)
+void VulkanRenderer::markPassEnd(GpuTimings::Pass pass)
 {
     if (!timestampPool_) return;
     passEndQueries_[pass] = timestampCount_++;
@@ -201,7 +180,7 @@ void VulkanRenderer::readGpuTimings()
 {
     if (!timestampCount_) return;
     // prepareFrame has already waited for this submission's fence. Only read markers we wrote.
-    std::array<uint64_t, TeamGpuTimings::PassCount + 1> ticks{};
+    std::array<uint64_t, GpuTimings::PassCount + 1> ticks{};
     check(vkGetQueryPoolResults(device_, timestampPool_, 0, timestampCount_, sizeof(ticks), ticks.data(),
                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults(timestamps)");
     const uint64_t mask = UINT64_MAX >> (64 - timestampValidBits_);
@@ -446,53 +425,9 @@ void VulkanRenderer::createFrameResources()
     if (timestampValidBits_ && timestampPeriodNs_ > 0) {
         VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         query.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        query.queryCount = TeamGpuTimings::PassCount + 1;
+        query.queryCount = GpuTimings::PassCount + 1;
         check(vkCreateQueryPool(device_, &query, nullptr, &timestampPool_), "vkCreateQueryPool(timestamps)");
     }
-}
-
-VkDeviceMemory VulkanRenderer::allocateMemory(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags properties)
-{
-    VkPhysicalDeviceMemoryProperties memoryProperties{};
-    vkGetPhysicalDeviceMemoryProperties(gpu_, &memoryProperties);
-
-    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
-        const auto flags = memoryProperties.memoryTypes[i].propertyFlags;
-        if ((requirements.memoryTypeBits & (1u << i)) == 0 || (flags & properties) != properties) {
-            continue;
-        }
-
-        VkMemoryAllocateInfo allocation{};
-        allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocation.allocationSize = requirements.size;
-        allocation.memoryTypeIndex = i;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        check(vkAllocateMemory(device_, &allocation, nullptr, &memory), "vkAllocateMemory");
-        return memory;
-    }
-    throw std::runtime_error("No compatible Vulkan memory type.");
-}
-
-void VulkanRenderer::createBuffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage,
-                                  VkMemoryPropertyFlags properties)
-{
-    VkBufferCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = size;
-    info.usage = usage;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    check(vkCreateBuffer(device_, &info, nullptr, &buffer.handle), "vkCreateBuffer");
-
-    VkMemoryRequirements requirements{};
-    vkGetBufferMemoryRequirements(device_, buffer.handle, &requirements);
-    buffer.memory = allocateMemory(requirements, properties);
-    check(vkBindBufferMemory(device_, buffer.handle, buffer.memory, 0), "vkBindBufferMemory");
-}
-
-void VulkanRenderer::destroyBuffer(const Buffer& buffer)
-{
-    vkDestroyBuffer(device_, buffer.handle, nullptr);
-    vkFreeMemory(device_, buffer.memory, nullptr);
 }
 
 void VulkanRenderer::uploadScene(const PackedLodScene& scene)
@@ -509,10 +444,10 @@ void VulkanRenderer::uploadScene(const PackedLodScene& scene)
     try {
         shadow_->setScene(scene, groundHeight - (scene.modelCenterRadius.w > 0 ? scene.modelCenterRadius.w : scene.centerRadius.w) * 0.05f);
     } catch (...) {
-        destroyBuffer(mesh);
+        vkutil::destroyBuffer(device_, mesh);
         throw;
     }
-    destroyBuffer(meshBuffer_);
+    vkutil::destroyBuffer(device_, meshBuffer_);
     meshBuffer_ = mesh;
     indexOffset_ = scene.mesh.vertices.size() * sizeof(Vertex);
     lodSelection_ = std::move(replacement);
@@ -524,7 +459,7 @@ void VulkanRenderer::uploadScene(const PackedLodScene& scene)
     timings_ = {};
 }
 
-VulkanRenderer::Buffer VulkanRenderer::createMeshBuffer(const MeshSource& mesh)
+vkutil::Buffer VulkanRenderer::createMeshBuffer(const MeshSource& mesh)
 {
     const auto& indices = mesh.indices;
     if (mesh.vertices.empty() || indices.empty() || indices.size() > std::numeric_limits<uint32_t>::max()) {
@@ -538,18 +473,15 @@ VulkanRenderer::Buffer VulkanRenderer::createMeshBuffer(const MeshSource& mesh)
     const auto meshUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     check(vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, kWaitForever), "vkWaitForFences");
-    Buffer replacement;
-    Buffer staging;
+    vkutil::Buffer replacement;
+    vkutil::Buffer staging;
     try {
-        createBuffer(replacement, bufferSize, meshUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        replacement = vkutil::createBuffer(gpu_, device_, bufferSize, meshUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         const auto stagingMemory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        createBuffer(staging, bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stagingMemory);
-        void* mapped = nullptr;
-        check(vkMapMemory(device_, staging.memory, 0, bufferSize, 0, &mapped), "vkMapMemory");
-        auto* bytes = static_cast<char*>(mapped);
+        staging = vkutil::createBuffer(gpu_, device_, bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stagingMemory, true);
+        auto* bytes = static_cast<char*>(staging.mapped);
         std::memcpy(bytes, mesh.vertices.data(), vertexBytes);
         std::memcpy(bytes + vertexBytes, indices.data(), indexBytes);
-        vkUnmapMemory(device_, staging.memory);
 
         check(vkResetCommandBuffer(commandBuffer_, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo begin{};
@@ -578,11 +510,11 @@ VulkanRenderer::Buffer VulkanRenderer::createMeshBuffer(const MeshSource& mesh)
         check(vkQueueSubmit(graphicsQueue_, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
         check(vkQueueWaitIdle(graphicsQueue_), "vkQueueWaitIdle");
     } catch (...) {
-        destroyBuffer(staging);
-        destroyBuffer(replacement);
+        vkutil::destroyBuffer(device_, staging);
+        vkutil::destroyBuffer(device_, replacement);
         throw;
     }
-    destroyBuffer(staging);
+    vkutil::destroyBuffer(device_, staging);
     return replacement;
 }
 
@@ -592,8 +524,7 @@ void VulkanRenderer::selectDepthFormat()
     for (VkFormat format : formats) {
         VkFormatProperties properties{};
         vkGetPhysicalDeviceFormatProperties(gpu_, format, &properties);
-        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                              (captureFrame_ ? VK_FORMAT_FEATURE_TRANSFER_SRC_BIT : 0);
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
         if ((properties.optimalTilingFeatures & required) == required) {
             depthFormat_ = format;
             return;
@@ -613,14 +544,14 @@ void VulkanRenderer::createDepthResources()
     image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (captureFrame_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+    image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     check(vkCreateImage(device_, &image, nullptr, &depthImage_), "vkCreateImage");
 
     VkMemoryRequirements requirements{};
     vkGetImageMemoryRequirements(device_, depthImage_, &requirements);
-    depthMemory_ = allocateMemory(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    depthMemory_ = vkutil::allocateMemory(gpu_, device_, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     check(vkBindImageMemory(device_, depthImage_, depthMemory_, 0), "vkBindImageMemory");
 
     VkImageViewCreateInfo view{};
@@ -691,7 +622,7 @@ void VulkanRenderer::recreateSwapchain(int width, int height)
     info.imageColorSpace = format.colorSpace;
     info.imageExtent = extent_;
     info.imageArrayLayers = 1;
-    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (captureFrame_ ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if ((capabilities.supportedUsageFlags & info.imageUsage) != info.imageUsage)
         throw std::runtime_error("Surface does not support the requested swapchain image usage.");
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -708,18 +639,7 @@ void VulkanRenderer::recreateSwapchain(int width, int height)
 
     if (format.format != colorFormat_) {
         shutdownUi();
-        vkDestroyPipeline(device_, pipeline_, nullptr);
-        pipeline_ = VK_NULL_HANDLE;
-        vkDestroyPipeline(device_, wireframePipeline_, nullptr);
-        wireframePipeline_ = VK_NULL_HANDLE;
-        vkDestroyPipeline(device_, boundsPipeline_, nullptr);
-        boundsPipeline_ = VK_NULL_HANDLE;
-        vkDestroyPipeline(device_, groundPipeline_, nullptr);
-        groundPipeline_ = VK_NULL_HANDLE;
-        vkDestroyPipeline(device_, tessellationPipeline_, nullptr);
-        tessellationPipeline_ = VK_NULL_HANDLE;
-        vkDestroyPipeline(device_, tessellationWireframePipeline_, nullptr);
-        tessellationWireframePipeline_ = VK_NULL_HANDLE;
+        destroyPipelines();
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         renderPass_ = VK_NULL_HANDLE;
         colorFormat_ = format.format;
@@ -784,7 +704,7 @@ void VulkanRenderer::createRenderPass()
     depth.format = depthFormat_;
     depth.samples = VK_SAMPLE_COUNT_1_BIT;
     depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth.storeOp = captureFrame_ ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -823,171 +743,50 @@ void VulkanRenderer::createRenderPass()
 
 void VulkanRenderer::createPipeline()
 {
-    VkShaderModule vertex = createShaderModule(device_, kVertexShader, sizeof(kVertexShader));
-    VkShaderModule fragment = VK_NULL_HANDLE;
-    VkShaderModule control = VK_NULL_HANDLE;
-    VkShaderModule evaluation = VK_NULL_HANDLE;
-    try {
-        fragment = createShaderModule(device_, kFragmentShader, sizeof(kFragmentShader));
-        if (tessellationSupported_) {
-            control = createShaderModule(device_, kTessellationControlShader, sizeof(kTessellationControlShader));
-            evaluation = createShaderModule(device_, kTessellationEvaluationShader, sizeof(kTessellationEvaluationShader));
+    vkutil::GraphicsPipelineSettings mesh;
+    mesh.vertex = {kVertexShader, sizeof(kVertexShader)};
+    mesh.fragment = {kFragmentShader, sizeof(kFragmentShader)};
+    mesh.layout = pipelineLayout_;
+    mesh.renderPass = renderPass_;
+    pipeline_ = vkutil::createGraphicsPipeline(device_, mesh);
+    if (wireframeSupported_) {
+        mesh.polygonMode = VK_POLYGON_MODE_LINE;
+        wireframePipeline_ = vkutil::createGraphicsPipeline(device_, mesh);
+    }
+    if (tessellationSupported_) {
+        mesh.control = {kTessellationControlShader, sizeof(kTessellationControlShader)};
+        mesh.evaluation = {kTessellationEvaluationShader, sizeof(kTessellationEvaluationShader)};
+        mesh.polygonMode = VK_POLYGON_MODE_FILL;
+        tessellationPipeline_ = vkutil::createGraphicsPipeline(device_, mesh);
+        if (wireframeSupported_) {
+            mesh.polygonMode = VK_POLYGON_MODE_LINE;
+            tessellationWireframePipeline_ = vkutil::createGraphicsPipeline(device_, mesh);
         }
-    } catch (...) {
-        vkDestroyShaderModule(device_, evaluation, nullptr);
-        vkDestroyShaderModule(device_, control, nullptr);
-        vkDestroyShaderModule(device_, fragment, nullptr);
-        vkDestroyShaderModule(device_, vertex, nullptr);
-        throw;
     }
 
-    VkPipelineShaderStageCreateInfo stages[4]{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertex;
-    stages[0].pName = "main";
-    stages[1] = stages[0];
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment;
-    stages[2] = stages[0];
-    stages[2].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
-    stages[2].module = control;
-    stages[3] = stages[0];
-    stages[3].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
-    stages[3].module = evaluation;
+    vkutil::GraphicsPipelineSettings ground;
+    ground.vertex = {kGroundShader, sizeof(kGroundShader)};
+    ground.fragment = {kFragmentShader, sizeof(kFragmentShader)};
+    ground.layout = pipelineLayout_;
+    ground.renderPass = renderPass_;
+    ground.vertexAttributes = 0;
+    groundPipeline_ = vkutil::createGraphicsPipeline(device_, ground);
 
-    const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attributes[] = {
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
-        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, texcoord)}
-    };
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInput.vertexBindingDescriptionCount = 1;
-    vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = 3;
-    vertexInput.pVertexAttributeDescriptions = attributes;
-    VkPipelineInputAssemblyStateCreateInfo assembly{};
-    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineViewportStateCreateInfo viewport{};
-    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewport.viewportCount = 1;
-    viewport.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo rasterization{};
-    rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterization.cullMode = VK_CULL_MODE_NONE;
-    rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rasterization.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo samples{};
-    samples.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineDepthStencilStateCreateInfo depthTest{};
-    depthTest.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depthTest.depthTestEnable = VK_TRUE;
-    depthTest.depthWriteEnable = VK_TRUE;
-    depthTest.depthCompareOp = VK_COMPARE_OP_LESS;
-
-    VkPipelineColorBlendAttachmentState color{};
-    color.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &color;
-
-    const VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamic{};
-    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = 2;
-    dynamic.pDynamicStates = dynamicStates;
-
-    VkGraphicsPipelineCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    info.stageCount = 2;
-    info.pStages = stages;
-    info.pVertexInputState = &vertexInput;
-    info.pInputAssemblyState = &assembly;
-    info.pViewportState = &viewport;
-    info.pRasterizationState = &rasterization;
-    info.pMultisampleState = &samples;
-    info.pDepthStencilState = &depthTest;
-    info.pColorBlendState = &blend;
-    info.pDynamicState = &dynamic;
-    info.layout = pipelineLayout_;
-    info.renderPass = renderPass_;
-    VkResult result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_);
-    if (result == VK_SUCCESS && wireframeSupported_) {
-        rasterization.polygonMode = VK_POLYGON_MODE_LINE;
-        result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &wireframePipeline_);
-    }
-    if (result == VK_SUCCESS && tessellationSupported_) {
-        VkPipelineTessellationStateCreateInfo tessellation{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
-        tessellation.patchControlPoints = 3;
-        info.stageCount = 4;
-        info.pTessellationState = &tessellation;
-        assembly.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
-        rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-        result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &tessellationPipeline_);
-        if (result == VK_SUCCESS && wireframeSupported_) {
-            rasterization.polygonMode = VK_POLYGON_MODE_LINE;
-            result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &tessellationWireframePipeline_);
-        }
-        info.stageCount = 2;
-        info.pTessellationState = nullptr;
-        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    }
-
-    vkDestroyShaderModule(device_, evaluation, nullptr);
-    vkDestroyShaderModule(device_, control, nullptr);
-    vkDestroyShaderModule(device_, fragment, nullptr);
-    vkDestroyShaderModule(device_, vertex, nullptr);
-    check(result, "vkCreateGraphicsPipelines");
-
-    vertex = createShaderModule(device_, kGroundShader, sizeof(kGroundShader));
-    try {
-        fragment = createShaderModule(device_, kFragmentShader, sizeof(kFragmentShader));
-    } catch (...) {
-        vkDestroyShaderModule(device_, vertex, nullptr);
-        throw;
-    }
-    stages[0].module = vertex;
-    stages[1].module = fragment;
-    vertexInput.vertexBindingDescriptionCount = 0;
-    vertexInput.vertexAttributeDescriptionCount = 0;
-    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-    result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &groundPipeline_);
-    vkDestroyShaderModule(device_, fragment, nullptr);
-    vkDestroyShaderModule(device_, vertex, nullptr);
-    check(result, "vkCreateGraphicsPipelines(ground)");
-
-    vertex = createShaderModule(device_, kBoundsVertexShader, sizeof(kBoundsVertexShader));
-    try {
-        fragment = createShaderModule(device_, kBoundsFragmentShader, sizeof(kBoundsFragmentShader));
-    } catch (...) {
-        vkDestroyShaderModule(device_, vertex, nullptr);
-        throw;
-    }
-    stages[0].module = vertex;
-    stages[1].module = fragment;
-    vertexInput.vertexBindingDescriptionCount = 0;
-    vertexInput.vertexAttributeDescriptionCount = 0;
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-    rasterization.polygonMode = VK_POLYGON_MODE_FILL;
-    depthTest.depthTestEnable = VK_FALSE;
-    depthTest.depthWriteEnable = VK_FALSE;
-    result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &boundsPipeline_);
-    vkDestroyShaderModule(device_, fragment, nullptr);
-    vkDestroyShaderModule(device_, vertex, nullptr);
-    check(result, "vkCreateGraphicsPipelines(bounds)");
+    auto bounds = ground;
+    bounds.vertex = {kBoundsVertexShader, sizeof(kBoundsVertexShader)};
+    bounds.fragment = {kBoundsFragmentShader, sizeof(kBoundsFragmentShader)};
+    bounds.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    bounds.depthTest = false;
+    boundsPipeline_ = vkutil::createGraphicsPipeline(device_, bounds);
 }
-
+void VulkanRenderer::destroyPipelines()
+{
+    for (auto* pipeline : {&pipeline_, &wireframePipeline_, &boundsPipeline_, &groundPipeline_,
+                           &tessellationPipeline_, &tessellationWireframePipeline_}) {
+        vkDestroyPipeline(device_, *pipeline, nullptr);
+        *pipeline = VK_NULL_HANDLE;
+    }
+}
 void VulkanRenderer::destroySwapchain()
 {
     for (const auto& image : swapchainImages_) {
@@ -1057,7 +856,7 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
     check(vkBeginCommandBuffer(commandBuffer_, &begin), "vkBeginCommandBuffer");
 
     if (timestampPool_) {
-        vkCmdResetQueryPool(commandBuffer_, timestampPool_, 0, TeamGpuTimings::PassCount + 1);
+        vkCmdResetQueryPool(commandBuffer_, timestampPool_, 0, GpuTimings::PassCount + 1);
         vkCmdWriteTimestamp(commandBuffer_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestampPool_, 0);
         timestampCount_ = 1;
         passEndQueries_.fill(0);
@@ -1065,33 +864,45 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
     const auto view = camera.view(float(extent_.width) / float(extent_.height), float(extent_.height));
     auto activeTessellation = tessellation;
     if (!tessellationSupported_) activeTessellation.enabled = false;
-    const auto centerRadius = modelCenterRadius_;
-    const float padding = activeTessellation.maxDisplacement(centerRadius.w);
-    const auto deformation = activeTessellation.deformation(centerRadius.w);
-    const auto textureSettings = activeTessellation.textureSettings();
     if (shadow_->record(commandBuffer_, meshBuffer_.handle, indexOffset_, shadow, lod.testWall,
                         lod.wallScale, maxIndirectDrawCount_, activeTessellation))
-        markPassEnd(TeamGpuTimings::Shadow);
+        markPassEnd(GpuTimings::Shadow);
+    selectGeometry(view, lod, shadow, activeTessellation);
+    drawMainPass(imageIndex, view, lod, colorMode, wireframe, shadow, activeTessellation, ui);
+    markPassEnd(GpuTimings::Main);
+    check(vkEndCommandBuffer(commandBuffer_), "vkEndCommandBuffer");
+}
+
+void VulkanRenderer::selectGeometry(const CameraView& view, const LodSettings& lod, const ShadowSettings& shadow,
+                                    const TessellationSettings& tessellation)
+{
+    const float padding = tessellation.maxDisplacement(modelCenterRadius_.w);
     const bool updateSelection = !lod.frozen || !lodSelection_->hasResult();
     hiZ_->setWallScale(lod.wallScale);
     auto selectionSettings = lod;
     selectionSettings.boundsPadding = padding;
     lodSelection_->record(commandBuffer_, view, selectionSettings);
     if (updateSelection) {
-        markPassEnd(TeamGpuTimings::Selection);
+        markPassEnd(GpuTimings::Selection);
         selectionView_ = view;
         hiZ_->invalidate();
     }
     if ((lod.hiZCulling || lod.depthView != 0) && !hiZ_->hasDepth()) {
         hiZ_->build(commandBuffer_, extent_, selectionView_, meshBuffer_.handle, indexOffset_,
                     *lodSelection_, maxIndirectDrawCount_, lod.testWall, shadow.ground, shadow_->groundHeight(),
-                    0, true, activeTessellation);
-        markPassEnd(TeamGpuTimings::DepthPyramid);
+                    true, tessellation);
+        markPassEnd(GpuTimings::DepthPyramid);
     }
     if (updateSelection && lod.hiZCulling) {
         hiZ_->cull(commandBuffer_, *lodSelection_, padding, lod.hierarchyCulling);
-        markPassEnd(TeamGpuTimings::Occlusion);
+        markPassEnd(GpuTimings::Occlusion);
     }
+}
+
+void VulkanRenderer::drawMainPass(uint32_t imageIndex, const CameraView& view, const LodSettings& lod,
+                                 MeshColorMode colorMode, bool wireframe, const ShadowSettings& shadow,
+                                 const TessellationSettings& tessellation, ImDrawData* ui)
+{
     if (tessellationSupported_) vkCmdResetQueryPool(commandBuffer_, triangleQuery_, 0, 1);
 
     VkClearValue clearValues[2]{};
@@ -1106,25 +917,16 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
     pass.pClearValues = clearValues;
     vkCmdBeginRenderPass(commandBuffer_, &pass, VK_SUBPASS_CONTENTS_INLINE);
 
-    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent_.width),
-                              static_cast<float>(extent_.height), 0.0f, 1.0f};
-    const VkRect2D scissor{{0, 0}, extent_};
-    vkCmdSetViewport(commandBuffer_, 0, 1, &viewport);
-    vkCmdSetScissor(commandBuffer_, 0, 1, &scissor);
+    vkutil::setViewport(commandBuffer_, extent_);
     const bool tessellate = tessellation.enabled && tessellationSupported_;
     const VkPipeline meshPipeline = tessellate
         ? (wireframe && wireframeSupported_ ? tessellationWireframePipeline_ : tessellationPipeline_)
         : (wireframe && wireframeSupported_ ? wireframePipeline_ : pipeline_);
     vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, meshPipeline);
 
-    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 0,
-                       sizeof(view.viewProjection), &view.viewProjection);
-    const glm::uvec4 options{uint32_t(colorMode), uint32_t(std::clamp(tessellation.level, 1, 8)), 0, 0};
-    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_,
-                       sizeof(glm::mat4), sizeof(options), &options);
-    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 80, sizeof(deformation), &deformation);
-    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 96, sizeof(centerRadius), &centerRadius);
-    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 112, sizeof(textureSettings), &textureSettings);
+    MeshDrawConstants constants(view.viewProjection, modelCenterRadius_, tessellation, uint32_t(colorMode));
+    constants.options.z = lodSelection_->levelCount() - 1;
+    vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 0, sizeof(constants), &constants);
     const VkDescriptorSet descriptorSets[] = {lodSelection_->descriptorSet(), shadow_->descriptorSet(), heightMap_->descriptorSet()};
     vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                             0, 3, descriptorSets, 0, nullptr);
@@ -1133,13 +935,7 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
     vkCmdBindVertexBuffers(commandBuffer_, 0, 1, &meshBuffer_.handle, &vertexOffset);
     vkCmdBindIndexBuffer(commandBuffer_, meshBuffer_.handle, indexOffset_, VK_INDEX_TYPE_UINT32);
     if (tessellationSupported_) vkCmdBeginQuery(commandBuffer_, triangleQuery_, 0, 0);
-    for (uint32_t first = 0; first < lodSelection_->commandCount();) {
-        const uint32_t count = std::min(maxIndirectDrawCount_, lodSelection_->commandCount() - first);
-        vkCmdDrawIndexedIndirect(commandBuffer_, lodSelection_->indirectBuffer(),
-                                  VkDeviceSize(first) * sizeof(VkDrawIndexedIndirectCommand),
-                                  count, sizeof(VkDrawIndexedIndirectCommand));
-        first += count;
-    }
+    lodSelection_->draw(commandBuffer_, maxIndirectDrawCount_);
     if (tessellationSupported_) {
         vkCmdEndQuery(commandBuffer_, triangleQuery_, 0);
         triangleQueryPending_ = true;
@@ -1158,7 +954,7 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
         vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, boundsPipeline_);
         vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 0,
                            sizeof(view.viewProjection), &view.viewProjection);
-        const glm::vec4 boundsExpansion{padding, 0, 0, 0};
+        const glm::vec4 boundsExpansion{tessellation.maxDisplacement(modelCenterRadius_.w), 0, 0, 0};
         vkCmdPushConstants(commandBuffer_, pipelineLayout_, drawShaderStages_, 80, sizeof(boundsExpansion), &boundsExpansion);
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                 0, 3, descriptorSets, 0, nullptr);
@@ -1169,9 +965,6 @@ void VulkanRenderer::recordDraw(uint32_t imageIndex, const OrbitCamera& camera, 
 
     if (ui) ImGui_ImplVulkan_RenderDrawData(ui, commandBuffer_);
     vkCmdEndRenderPass(commandBuffer_);
-    markPassEnd(TeamGpuTimings::Main);
-    if (captureFrame_) captureFrame_(commandBuffer_, swapchainImages_[imageIndex].image);
-    check(vkEndCommandBuffer(commandBuffer_), "vkEndCommandBuffer");
 }
 
 bool VulkanRenderer::drawFrame(const OrbitCamera& camera, const LodSettings& lod, MeshColorMode colorMode,

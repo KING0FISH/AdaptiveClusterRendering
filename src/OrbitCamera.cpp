@@ -40,11 +40,6 @@ void OrbitCamera::reset()
     pitch_ = std::asin(kInitialDirection.y / glm::length(kInitialDirection));
 }
 
-glm::mat4 OrbitCamera::viewProjection(float aspectRatio) const
-{
-    return view(aspectRatio, 1.0f).viewProjection;
-}
-
 CameraView OrbitCamera::view(float aspectRatio, float height) const
 {
     const float horizontal = std::cos(pitch_);

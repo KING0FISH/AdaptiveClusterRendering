@@ -1,11 +1,11 @@
 #include "SceneData.h"
 
-#include "ObjLoader.h"
-#include "PendingSave.h"
+#include "ModelLoader.h"
 #include <glm/common.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -13,9 +13,40 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <unordered_map>
 
 namespace {
+
+// Reserve a private sibling directory atomically, even across processes.
+// Rename the completed file on the same filesystem to publish it.
+class PendingSave {
+public:
+    PendingSave(const std::filesystem::path& target, const char* filename)
+    {
+        static std::atomic<uint64_t> serial{0};
+        do {
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            directory = target.parent_path() / (".acr-save-" + std::to_string(stamp) + "-" +
+                                                 std::to_string(serial.fetch_add(1)));
+        } while (!std::filesystem::create_directory(directory));
+        file = directory / filename;
+    }
+    ~PendingSave()
+    {
+        std::error_code ignored;
+        std::filesystem::remove(file, ignored);
+        std::filesystem::remove(directory, ignored);
+    }
+    PendingSave(const PendingSave&) = delete;
+    PendingSave& operator=(const PendingSave&) = delete;
+    std::filesystem::path file;
+
+private:
+    std::filesystem::path directory;
+};
+
 constexpr std::array<char, 8> kMagic{'A', 'C', 'R', 'M', '1', '\r', '\n', '\0'};
 constexpr uint32_t kHeaderBytes = 64;
 constexpr uint32_t kHierarchyHeaderBytes = 72;
@@ -212,7 +243,141 @@ SceneData readScene(const std::filesystem::path& path)
     validateScene(scene);
     return scene;
 }
+uint32_t count32(size_t count)
+{
+    if (count > UINT32_MAX) throw std::runtime_error("Hierarchy exceeds 32-bit addressing.");
+    return static_cast<uint32_t>(count);
+}
+
+uint32_t indexAt(const SceneData& scene, uint32_t i)
+{
+    return i < scene.dataset.indices.size() ? scene.dataset.indices[i]
+                                           : scene.hierarchy.coarse.indices[i - scene.dataset.indices.size()];
+}
+
+template <class F>
+void visitNodeTriangles(const SceneData& scene, uint32_t id, F visit)
+{
+    const auto& node = scene.hierarchy.nodes[id];
+    for (uint32_t c = 0; c < node.clusterCount; ++c) {
+        const auto& cluster = sceneCluster(scene, node.firstCluster + c);
+        for (uint32_t i = 0; i < cluster.indexCount; i += 3) {
+            const auto first = cluster.firstIndex + i;
+            visit(indexAt(scene, first), indexAt(scene, first + 1), indexAt(scene, first + 2));
+        }
+    }
+}
 } // namespace
+
+AcrLevelRecord sceneLevel(const SceneData& scene, uint32_t level)
+{
+    if (!scene.hierarchy.levels.empty()) return scene.hierarchy.levels.at(level);
+    if (level) throw std::out_of_range("Scene has only its original level.");
+    return {0, 0, 0, count32(scene.dataset.clusters.size()), 0, count32(scene.dataset.indices.size()), 0};
+}
+
+const Cluster& sceneCluster(const SceneData& scene, uint32_t id)
+{
+    return id < scene.dataset.clusters.size()
+               ? scene.dataset.clusters[id]
+               : scene.hierarchy.coarse.clusters.at(id - scene.dataset.clusters.size());
+}
+
+void validateMeshHierarchy(const SceneData& scene)
+{
+    const auto& hierarchy = scene.hierarchy;
+    const auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("Invalid ACR hierarchy geometry, bounds or links.");
+    };
+    if (hierarchy.levels.empty()) {
+        check(hierarchy.nodes.empty() && hierarchy.children.empty() && hierarchy.coarse.indices.empty() &&
+              hierarchy.coarse.clusters.empty() && !hierarchy.levelVertexAttributes);
+        return;
+    }
+    const uint64_t clusters = scene.dataset.clusters.size() + hierarchy.coarse.clusters.size();
+    const uint64_t indices = scene.dataset.indices.size() + hierarchy.coarse.indices.size();
+    check(indices <= UINT32_MAX && clusters <= UINT32_MAX && hierarchy.nodes.size() <= UINT32_MAX &&
+          hierarchy.children.size() <= UINT32_MAX);
+    check(hierarchy.levels.front().clusterCount == scene.dataset.clusters.size() &&
+          hierarchy.levels.front().indexCount == scene.dataset.indices.size());
+    for (auto v : hierarchy.coarse.indices)
+        check(v < scene.mesh.vertices.size());
+    uint64_t nextNode = 0, nextCluster = 0, nextIndex = 0, nextChild = 0;
+    std::vector<bool> referenced(hierarchy.nodes.size());
+    std::vector<uint32_t> childVertexOwner(scene.mesh.vertices.size(), kNoParent);
+    // The endpoint simplifier keeps topology positions and recomputes per-level
+    // attributes. Associate those copies by original position ID, never by proximity.
+    std::vector<uint32_t> origin;
+    if (hierarchy.levelVertexAttributes) {
+        std::unordered_map<uint32_t, uint32_t> byPosition;
+        origin.reserve(scene.mesh.vertices.size());
+        for (size_t i = 0; i < scene.mesh.vertices.size(); ++i) {
+            const auto original = byPosition.try_emplace(scene.mesh.positionIds[i], count32(i)).first->second;
+            check(scene.mesh.vertices[original].position == scene.mesh.vertices[i].position);
+            origin.push_back(original);
+        }
+    }
+    const auto topologyVertex = [&](uint32_t v) { return origin.empty() ? v : origin[v]; };
+    for (size_t depth = 0; depth < hierarchy.levels.size(); ++depth) {
+        const auto& level = hierarchy.levels[depth];
+        check(level.firstNode == nextNode && level.firstCluster == nextCluster && level.firstIndex == nextIndex &&
+              level.nodeCount > 0 && nextNode + level.nodeCount <= hierarchy.nodes.size() &&
+              nextCluster + level.clusterCount <= clusters && nextIndex + level.indexCount <= indices &&
+              std::isfinite(level.buildMs) && level.buildMs >= 0);
+        const auto previousLimit = depth ? hierarchy.levels[depth - 1].maxDiameterPixels : 0u;
+        check((depth || !level.maxDiameterPixels) &&
+              (!previousLimit || (level.maxDiameterPixels && level.maxDiameterPixels < previousLimit)));
+        if (depth) check(level.indexCount <= hierarchy.levels[depth - 1].indexCount);
+        for (uint32_t n = 0; n < level.nodeCount; ++n, ++nextNode) {
+            const auto& node = hierarchy.nodes[nextNode];
+            check(node.firstCluster == nextCluster && node.clusterCount && nextCluster + node.clusterCount <= clusters &&
+                  node.firstChild == nextChild && nextChild + node.childCount <= hierarchy.children.size() &&
+                  std::isfinite(node.error) && node.error >= 0 &&
+                  (depth ? node.childCount > 0 : node.childCount == 0 && node.error == 0 && node.clusterCount == 1) &&
+                  (!level.maxDiameterPixels || node.childCount == 1));
+            check((depth + 1 == hierarchy.levels.size()) == (node.parent == kNoParent));
+            for (int axis = 0; axis < 3; ++axis)
+                check(std::isfinite(node.boundsMin[axis]) && std::isfinite(node.boundsMax[axis]) &&
+                      node.boundsMin[axis] <= node.boundsMax[axis]);
+            for (uint32_t k = 0; k < node.childCount; ++k, ++nextChild) {
+                uint32_t child = hierarchy.children[nextChild];
+                check(child >= hierarchy.levels[depth - 1].firstNode && child < level.firstNode && !referenced[child]);
+                referenced[child] = true;
+                const auto& childNode = hierarchy.nodes[child];
+                check(childNode.parent == nextNode && childNode.error <= node.error);
+                visitNodeTriangles(scene, child, [&](auto a, auto b, auto cIndex) {
+                    childVertexOwner[topologyVertex(a)] = childVertexOwner[topologyVertex(b)] =
+                        childVertexOwner[topologyVertex(cIndex)] = static_cast<uint32_t>(nextNode);
+                });
+                for (int axis = 0; axis < 3; ++axis)
+                    check(node.boundsMin[axis] <= childNode.boundsMin[axis] && node.boundsMax[axis] >= childNode.boundsMax[axis]);
+            }
+            for (uint32_t k = 0; k < node.clusterCount; ++k, ++nextCluster) {
+                const auto& cluster = sceneCluster(scene, static_cast<uint32_t>(nextCluster));
+                check(cluster.firstIndex == nextIndex && cluster.indexCount && cluster.indexCount % 3 == 0 &&
+                      cluster.indexCount / 3 <= scene.maxTrianglesPerCluster && nextIndex + cluster.indexCount <= indices);
+                for (int axis = 0; axis < 3; ++axis)
+                    check(cluster.boundsMin[axis] >= node.boundsMin[axis] && cluster.boundsMax[axis] <= node.boundsMax[axis] &&
+                          cluster.boundsMin[axis] <= cluster.boundsMax[axis]);
+                if (depth)
+                    for (uint32_t j = 0; j < cluster.indexCount; ++j) {
+                        const auto vertex = indexAt(scene, cluster.firstIndex + j);
+                        check(childVertexOwner[topologyVertex(vertex)] == nextNode);
+                        const auto& position = scene.mesh.vertices[vertex].position;
+                        for (int axis = 0; axis < 3; ++axis)
+                            check(position[axis] >= cluster.boundsMin[axis] && position[axis] <= cluster.boundsMax[axis]);
+                    }
+                nextIndex += cluster.indexCount;
+            }
+        }
+        check(nextCluster == uint64_t(level.firstCluster) + level.clusterCount &&
+              nextIndex == uint64_t(level.firstIndex) + level.indexCount);
+    }
+    check(nextNode == hierarchy.nodes.size() && nextCluster == clusters && nextIndex == indices &&
+          nextChild == hierarchy.children.size());
+    for (size_t i = 0; i < hierarchy.levels.back().firstNode; ++i)
+        check(referenced[i]);
+}
 
 void validateScene(const SceneData& scene)
 {
@@ -263,36 +428,12 @@ SceneData buildScene(MeshSource mesh, uint32_t maxTrianglesPerCluster)
     return result;
 }
 
-SceneData makeMockScene()
-{
-    // Four hand-authored tetrahedra: fixed IDs/ranges/bounds, independent of the
-    // clustering algorithm so Track B/C can work before Track A is available.
-    SceneData scene;
-    scene.maxTrianglesPerCluster = 4;
-    constexpr uint32_t faces[] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
-    const glm::vec3 local[] = {{-.6f, -.5f, -.5f}, {.6f, -.5f, -.5f}, {0, -.5f, .6f}, {0, .7f, 0}};
-    for (uint32_t id = 0; id < 4; ++id) {
-        const glm::vec3 center{(id % 2 ? 1.f : -1.f), (id / 2 ? .9f : -.9f), 0};
-        const uint32_t base = static_cast<uint32_t>(scene.mesh.vertices.size());
-        for (uint32_t v = 0; v < 4; ++v) {
-            scene.mesh.vertices.push_back({local[v] + center, {0, 1, 0}, {0, 0}});
-            scene.mesh.positionIds.push_back(base + v);
-        }
-        for (uint32_t v : faces) scene.mesh.indices.push_back(base + v);
-        scene.dataset.clusters.push_back({id * 12, 12, center + glm::vec3(-.6f, -.5f, -.5f),
-                                         center + glm::vec3(.6f, .7f, .6f)});
-    }
-    scene.dataset.indices = scene.mesh.indices;
-    validateScene(scene);
-    return scene;
-}
-
 SceneData loadScene(const std::filesystem::path& path)
 {
     auto extension = path.extension().u8string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (extension == ".obj") return buildScene(loadObj(path));
+    if (extension == ".obj") return buildScene(loadModel(path));
     if (extension == ".acr") return readScene(path);
     throw std::runtime_error("Unsupported scene file; choose .obj or .acr.");
 }

@@ -1,7 +1,6 @@
 #include "Viewer.h"
-#include "TeamViewerPanel.h"
-#include "ViewerUiStyle.h"
-#include "TeamScene.h"
+#include "ViewerPanel.h"
+#include "SceneBuilder.h"
 
 #include "MeshSource.h"
 #include "OrbitCamera.h"
@@ -28,6 +27,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr char kViewerTitle[] = "Adaptive Cluster Rendering (M3)";
+constexpr char kViewerTitle[] = "Adaptive Cluster Rendering";
 
 struct ViewerInput {
     double cursorX = 0.0;
@@ -54,10 +54,13 @@ public:
     {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
-        viewer_ui::configure();
-        if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
+        try {
+            ViewerPanel::configure();
+            if (!ImGui_ImplGlfw_InitForVulkan(window, true))
+                throw std::runtime_error("Could not initialize ImGui input.");
+        } catch (...) {
             ImGui::DestroyContext();
-            throw std::runtime_error("Could not initialize ImGui input.");
+            throw;
         }
     }
 
@@ -74,12 +77,12 @@ public:
 ViewerModel makeModel(SceneData scene, std::string name, VulkanRenderer& renderer, const DemoAsset* demo = nullptr,
                       const SceneGrid& grid = {})
 {
-    const auto packed = makeGridScene(packTeamScene(scene), grid);
+    const auto packed = makeGridScene(packScene(scene), grid);
     if (packed.centerRadius.w <= 0.0f || !std::isfinite(packed.centerRadius.w))
         throw std::runtime_error("Cannot frame a mesh with invalid bounds.");
     auto camera = demo ? demoCamera(demo->view, packed, renderer.framebufferExtent()) :
                          OrbitCamera(glm::vec3(packed.centerRadius), packed.centerRadius.w);
-    if (grid.count > 1) {
+    if (grid.count > 1 && !demo) {
         camera = OrbitCamera(glm::vec3(packed.modelCenterRadius), packed.modelCenterRadius.w);
         camera.frameBounds(glm::vec3(packed.centerRadius), packed.centerRadius.w);
     }
@@ -111,15 +114,24 @@ ViewerModel makeModel(SceneData scene, std::string name, VulkanRenderer& rendere
     return model;
 }
 
+OrbitCamera sceneCamera(const ViewerModel& model, bool frameAll = true)
+{
+    OrbitCamera camera(glm::vec3(model.modelBounds), model.modelBounds.w);
+    if (model.grid.count > 1) {
+        if (frameAll) camera.frameBounds(glm::vec3(model.gridBounds), model.gridBounds.w);
+        else camera.setSceneBounds(glm::vec3(model.gridBounds), model.gridBounds.w);
+    }
+    return camera;
+}
+
 void applySceneGrid(ViewerModel& model, VulkanRenderer& renderer, const SceneGrid& grid)
 {
-    const auto packed = makeGridScene(packTeamScene(model.scene), grid);
+    const auto packed = makeGridScene(packScene(model.scene), grid);
     renderer.uploadScene(packed);
     model.grid = model.gridDraft = grid;
     model.gridBounds = packed.centerRadius;
     model.modelBounds = packed.modelCenterRadius;
-    model.camera = OrbitCamera(glm::vec3(model.modelBounds), model.modelBounds.w);
-    if (grid.count > 1) model.camera.frameBounds(glm::vec3(packed.centerRadius), packed.centerRadius.w);
+    model.camera = sceneCamera(model);
     model.homeCamera = model.camera;
 }
 
@@ -217,6 +229,47 @@ std::filesystem::path chooseFile(GLFWwindow* window, const wchar_t* filter, cons
     }
     return {};
 }
+
+void handleFileAction(FileAction action, GLFWwindow* window, ViewerModel& model,
+                      ViewSettings& settings, ViewerPanel& panel, VulkanRenderer& renderer,
+                      std::string& status)
+{
+    if (action == FileAction::SaveAcr) {
+        const auto path = chooseFile(window, L"Cluster scene (*.acr)\0*.acr\0", L"acr", true);
+        if (!path.empty()) {
+            const auto saved = saveSceneVerified(path, model.scene);
+            status = "Saved " + path.filename().u8string() + " (" + std::to_string(saved.fileBytes) + " bytes).";
+        }
+    } else if (action == FileAction::OpenHeight) {
+        const auto path = chooseFile(window, L"Height images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0", L"png");
+        if (!path.empty()) {
+            renderer.loadHeightMap(path);
+            settings.tessellation.displacement = model.hasUv;
+            settings.lod.frozen = false;
+            status.clear();
+        }
+    } else {
+        const auto path = chooseFile(
+            window, L"Models and ACR (*.obj;*.gltf;*.glb;*.acr)\0*.obj;*.gltf;*.glb;*.acr\0", L"acr");
+        if (!path.empty()) {
+            auto loaded = openScene(path);
+            const bool sameGeometry = sameSceneData(model.scene, loaded);
+            auto replacement = makeModel(std::move(loaded), path.filename().u8string(), renderer, nullptr, model.grid);
+            if (sameGeometry) {
+                replacement.camera = model.camera;
+                replacement.homeCamera = model.homeCamera;
+            } else {
+                panel.selectPreset(nullptr);
+                settings.lod.level = 0;
+                settings.tessellation.displacement = false;
+            }
+            model = std::move(replacement);
+            settings.lod.frozen = false;
+            showModelInfo(window, model);
+            status.clear();
+        }
+    }
+}
 #endif
 
 } // namespace
@@ -240,14 +293,16 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
     ViewerUi ui(window.get());
     VulkanRenderer renderer;
     renderer.initialize(window.get());
-    auto model = makeModel(std::move(scene), std::move(modelName), renderer);
+    const DemoAsset* initialDemo = modelName == "armadillo.acr" ? &kDemoViews.front() : nullptr;
+    auto model = makeModel(std::move(scene), std::move(modelName), renderer, initialDemo,
+                           initialDemo ? initialDemo->grid : SceneGrid{});
     showModelInfo(window.get(), model);
 
-    TeamViewSettings settings;
-    TeamViewerPanel panel;
+    ViewSettings settings = initialDemo ? demoSettings(initialDemo->view) : ViewSettings{};
+    ViewerPanel panel;
+    panel.selectPreset(initialDemo);
     std::string status;
-    bool gridPending = false;
-    SceneGrid requestedGrid;
+    std::optional<SceneGrid> requestedGrid;
     while (!glfwWindowShouldClose(window.get())) {
         glfwPollEvents();
         if (glfwWindowShouldClose(window.get())) {
@@ -264,17 +319,15 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
         ImGui::NewFrame();
         updateCamera(input, model.camera);
         const auto previousLevel = settings.lod.level;
-        const bool applyGrid = gridPending;
-        const auto pendingGrid = requestedGrid;
-        gridPending = false;
+        const auto pendingGrid = std::exchange(requestedGrid, std::nullopt);
         const auto action = panel.draw(model, settings, renderer, status);
         if (action.applyGrid) {
-            requestedGrid = model.gridDraft;
-            if (requestedGrid.count < 1 || requestedGrid.count > 1000 || requestedGrid.columns < 1 || requestedGrid.columns > 1000) {
+            const auto& grid = model.gridDraft;
+            if (grid.count < 1 || grid.count > 1000 || grid.columns < 1 || grid.columns > 1000) {
                 status = "Use 1 to 1000 models and 1 to 1000 models per row.";
             } else {
-                gridPending = true;
-                status = "Preparing " + std::to_string(requestedGrid.count) + " models. Please wait...";
+                requestedGrid = grid;
+                status = "Preparing " + std::to_string(grid.count) + " models. Please wait...";
             }
         }
         ImGui::Render();
@@ -283,9 +336,9 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
 
         if (const auto* demo = action.demo) {
             try {
-                auto source = openTeamScene(assetDirectory / demo->model, 8);
+                auto source = openScene(assetDirectory / demo->model, demo->levels);
                 if (demo->heightMap) renderer.loadHeightMap(assetDirectory / demo->heightMap);
-                model = makeModel(std::move(source), std::filesystem::path(demo->model).filename().u8string(), renderer, demo);
+                model = makeModel(std::move(source), std::filesystem::path(demo->model).filename().u8string(), renderer, demo, demo->grid);
                 settings = demoSettings(demo->view);
                 panel.selectPreset(demo);
                 showModelInfo(window.get(), model);
@@ -296,9 +349,9 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
             input = {};
             continue;
         }
-        if (applyGrid) {
+        if (pendingGrid) {
             try {
-                applySceneGrid(model, renderer, pendingGrid);
+                applySceneGrid(model, renderer, *pendingGrid);
                 settings.lod.frozen = false;
                 panel.selectPreset(nullptr);
                 status = "Applied " + std::to_string(model.grid.count) + " models (" +
@@ -310,17 +363,11 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
             }
             input = {};
         }
-        if (action.frameGrid) {
-            model.camera = OrbitCamera(glm::vec3(model.modelBounds), model.modelBounds.w);
-            if (model.grid.count > 1) model.camera.frameBounds(glm::vec3(model.gridBounds), model.gridBounds.w);
-        }
-        if (action.frontView) {
-            model.camera = OrbitCamera(glm::vec3(model.modelBounds), model.modelBounds.w);
-            if (model.grid.count > 1) model.camera.setSceneBounds(glm::vec3(model.gridBounds), model.gridBounds.w);
-        }
+        if (action.frameGrid) model.camera = sceneCamera(model);
+        if (action.frontView) model.camera = sceneCamera(model, false);
         if (action.buildLod) {
             try {
-                auto rebuilt = buildTeamScene(teamSourceMesh(model.scene), settings.trianglePercent * 0.01f);
+                auto rebuilt = buildSceneLods(sourceMesh(model.scene), settings.trianglePercent * 0.01f);
                 auto replacement = makeModel(std::move(rebuilt), model.name, renderer, nullptr, model.grid);
                 replacement.camera = model.camera;
                 replacement.homeCamera = model.homeCamera;
@@ -339,41 +386,7 @@ int runViewer(SceneData scene, std::string modelName, const std::filesystem::pat
         if (action.file == FileAction::None) continue;
         input = {};
         try {
-            if (action.file == FileAction::SaveAcr) {
-                const auto path = chooseFile(window.get(), L"Cluster scene (*.acr)\0*.acr\0", L"acr", true);
-                if (!path.empty()) {
-                    const auto saved = saveSceneVerified(path, model.scene);
-                    status = "Saved " + path.filename().u8string() + " (" + std::to_string(saved.fileBytes) + " bytes).";
-                }
-            } else if (action.file == FileAction::OpenHeight) {
-                const auto path = chooseFile(window.get(), L"Height images (*.png;*.jpg;*.jpeg;*.bmp)\0*.png;*.jpg;*.jpeg;*.bmp\0", L"png");
-                if (!path.empty()) {
-                    renderer.loadHeightMap(path);
-                    settings.tessellation.displacement = model.hasUv;
-                    settings.lod.frozen = false;
-                    status.clear();
-                }
-            } else {
-                const auto path = chooseFile(
-                    window.get(), L"Models and ACR (*.obj;*.gltf;*.glb;*.acr)\0*.obj;*.gltf;*.glb;*.acr\0", L"acr");
-                if (!path.empty()) {
-                    auto loaded = openTeamScene(path);
-                    const bool sameGeometry = sameSceneData(model.scene, loaded);
-                    auto replacement = makeModel(std::move(loaded), path.filename().u8string(), renderer, nullptr, model.grid);
-                    if (sameGeometry) {
-                        replacement.camera = model.camera;
-                        replacement.homeCamera = model.homeCamera;
-                    } else {
-                        panel.selectPreset(nullptr);
-                        settings.lod.level = 0;
-                        settings.tessellation.displacement = false;
-                    }
-                    model = std::move(replacement);
-                    settings.lod.frozen = false;
-                    showModelInfo(window.get(), model);
-                    status.clear();
-                }
-            }
+            handleFileAction(action.file, window.get(), model, settings, panel, renderer, status);
         } catch (const std::exception& failure) {
             status = failure.what();
             std::cerr << status << '\n';

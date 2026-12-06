@@ -1,3 +1,4 @@
+#include "VulkanHelpers.h"
 #include "HiZOcclusion.h"
 
 #include <algorithm>
@@ -6,6 +7,8 @@
 #include <string>
 
 namespace {
+
+using vkutil::check;
 
 constexpr uint32_t kDepthVertex[] = {
 #include "depth.vert.inc"
@@ -41,30 +44,7 @@ constexpr uint32_t kViewFragment[] = {
 #include "depth_view.frag.inc"
 };
 
-void check(VkResult result, const char* operation)
-{
-    if (result != VK_SUCCESS)
-        throw std::runtime_error(std::string(operation) + " failed (VkResult " + std::to_string(result) + ")");
-}
-
-VkShaderModule shaderModule(VkDevice device, const uint32_t* code, size_t size)
-{
-    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    info.codeSize = size;
-    info.pCode = code;
-    VkShaderModule module;
-    check(vkCreateShaderModule(device, &info, nullptr, &module), "vkCreateShaderModule");
-    return module;
-}
-
-void setViewport(VkCommandBuffer commands, VkExtent2D extent)
-{
-    const VkViewport viewport{0, 0, float(extent.width), float(extent.height), 0, 1};
-    const VkRect2D scissor{{0, 0}, extent};
-    vkCmdSetViewport(commands, 0, 1, &viewport);
-    vkCmdSetScissor(commands, 0, 1, &scissor);
-}
-
+using vkutil::setViewport;
 }
 
 HiZOcclusion::~HiZOcclusion()
@@ -128,8 +108,8 @@ void HiZOcclusion::initialize(VkPhysicalDevice gpu, VkDevice device, VkDescripto
     layout.pSetLayouts = &sampleLayout_;
     range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
     check(vkCreatePipelineLayout(device_, &layout, nullptr, &displayLayout_), "vkCreatePipelineLayout");
-    reducePipeline_ = createCompute(kReduceShader, sizeof(kReduceShader), reducePipelineLayout_);
-    cullPipeline_ = createCompute(kCullShader, sizeof(kCullShader), cullLayout_);
+    reducePipeline_ = vkutil::createComputePipeline(device_, kReduceShader, sizeof(kReduceShader), reducePipelineLayout_);
+    cullPipeline_ = vkutil::createComputePipeline(device_, kCullShader, sizeof(kCullShader), cullLayout_);
 
     VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sampler.magFilter = sampler.minFilter = VK_FILTER_NEAREST;
@@ -172,133 +152,44 @@ void HiZOcclusion::initialize(VkPhysicalDevice gpu, VkDevice device, VkDescripto
     pass.dependencyCount = 2;
     pass.pDependencies = dependencies;
     check(vkCreateRenderPass(device_, &pass, nullptr, &depthPass_), "vkCreateRenderPass");
-    depthPipeline_ = createGraphics(kDepthVertex, sizeof(kDepthVertex), nullptr, 0, geometryLayout_, depthPass_, true, false, true);
-    wallDepthPipeline_ = createGraphics(kWallVertex, sizeof(kWallVertex), nullptr, 0, geometryLayout_, depthPass_, false, false, true);
-    groundDepthPipeline_ = createGraphics(kGroundVertex, sizeof(kGroundVertex), nullptr, 0, geometryLayout_, depthPass_, false, false, true);
-    if (tessellationSupported)
-        tessellationDepthPipeline_ = createGraphics(kMeshVertex, sizeof(kMeshVertex), nullptr, 0,
-                                                    geometryLayout_, depthPass_, true, false, true, true);
-}
-
-VkPipeline HiZOcclusion::createCompute(const uint32_t* code, size_t size, VkPipelineLayout layout)
-{
-    const auto module = shaderModule(device_, code, size);
-    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    info.stage.module = module;
-    info.stage.pName = "main";
-    info.layout = layout;
-    VkPipeline pipeline;
-    const auto result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
-    vkDestroyShaderModule(device_, module, nullptr);
-    check(result, "vkCreateComputePipelines");
-    return pipeline;
-}
-
-VkPipeline HiZOcclusion::createGraphics(const uint32_t* vertexCode, size_t vertexSize,
-                                       const uint32_t* fragmentCode, size_t fragmentSize,
-                                       VkPipelineLayout layout, VkRenderPass pass, bool vertexInput, bool color, bool depth, bool tessellation)
-{
-    const auto vertex = shaderModule(device_, vertexCode, vertexSize);
-    VkShaderModule fragment = VK_NULL_HANDLE;
-    VkShaderModule control = VK_NULL_HANDLE;
-    VkShaderModule evaluation = VK_NULL_HANDLE;
-    try {
-        if (fragmentCode) fragment = shaderModule(device_, fragmentCode, fragmentSize);
-        if (tessellation) {
-            control = shaderModule(device_, kTessellationControl, sizeof(kTessellationControl));
-            evaluation = shaderModule(device_, kTessellationEvaluation, sizeof(kTessellationEvaluation));
-        }
-    } catch (...) {
-        vkDestroyShaderModule(device_, evaluation, nullptr);
-        vkDestroyShaderModule(device_, control, nullptr);
-        vkDestroyShaderModule(device_, fragment, nullptr);
-        vkDestroyShaderModule(device_, vertex, nullptr);
-        throw;
+    vkutil::GraphicsPipelineSettings depthSettings;
+    depthSettings.vertex = {kDepthVertex, sizeof(kDepthVertex)};
+    depthSettings.layout = geometryLayout_;
+    depthSettings.renderPass = depthPass_;
+    depthSettings.vertexAttributes = 1;
+    depthPipeline_ = vkutil::createGraphicsPipeline(device_, depthSettings);
+    depthSettings.vertexAttributes = 0;
+    depthSettings.vertex = {kWallVertex, sizeof(kWallVertex)};
+    wallDepthPipeline_ = vkutil::createGraphicsPipeline(device_, depthSettings);
+    depthSettings.vertex = {kGroundVertex, sizeof(kGroundVertex)};
+    groundDepthPipeline_ = vkutil::createGraphicsPipeline(device_, depthSettings);
+    if (tessellationSupported) {
+        depthSettings.vertexAttributes = 3;
+        depthSettings.vertex = {kMeshVertex, sizeof(kMeshVertex)};
+        depthSettings.control = {kTessellationControl, sizeof(kTessellationControl)};
+        depthSettings.evaluation = {kTessellationEvaluation, sizeof(kTessellationEvaluation)};
+        tessellationDepthPipeline_ = vkutil::createGraphicsPipeline(device_, depthSettings);
     }
-    VkPipelineShaderStageCreateInfo stages[4]{};
-    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vertex;
-    stages[0].pName = stages[1].pName = "main";
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment;
-    uint32_t stageCount = fragment ? 2u : 1u;
-    if (tessellation) {
-        stages[stageCount] = stages[0];
-        stages[stageCount].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
-        stages[stageCount++].module = control;
-        stages[stageCount] = stages[0];
-        stages[stageCount].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
-        stages[stageCount++].module = evaluation;
-    }
-    const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attributes[] = {
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
-        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, texcoord)}};
-    VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    input.vertexBindingDescriptionCount = input.vertexAttributeDescriptionCount = vertexInput ? 1 : 0;
-    if (tessellation) input.vertexAttributeDescriptionCount = 3;
-    input.pVertexBindingDescriptions = &binding;
-    input.pVertexAttributeDescriptions = attributes;
-    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    assembly.topology = tessellation ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineTessellationStateCreateInfo tessellationState{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
-    tessellationState.patchControlPoints = 3;
-    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    viewport.viewportCount = viewport.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.lineWidth = 1;
-    VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineDepthStencilStateCreateInfo depthTest{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    depthTest.depthTestEnable = depthTest.depthWriteEnable = depth;
-    depthTest.depthCompareOp = VK_COMPARE_OP_LESS;
-    VkPipelineColorBlendAttachmentState attachment{};
-    attachment.colorWriteMask = 15;
-    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = color ? 1 : 0;
-    blend.pAttachments = &attachment;
-    const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = 2;
-    dynamic.pDynamicStates = states;
-    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    info.stageCount = stageCount;
-    info.pStages = stages;
-    info.pVertexInputState = &input;
-    info.pInputAssemblyState = &assembly;
-    info.pViewportState = &viewport;
-    info.pRasterizationState = &raster;
-    info.pMultisampleState = &samples;
-    info.pDepthStencilState = &depthTest;
-    info.pColorBlendState = &blend;
-    info.pDynamicState = &dynamic;
-    info.pTessellationState = tessellation ? &tessellationState : nullptr;
-    info.layout = layout;
-    info.renderPass = pass;
-    VkPipeline pipeline;
-    const auto result = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
-    vkDestroyShaderModule(device_, evaluation, nullptr);
-    vkDestroyShaderModule(device_, control, nullptr);
-    vkDestroyShaderModule(device_, fragment, nullptr);
-    vkDestroyShaderModule(device_, vertex, nullptr);
-    check(result, "vkCreateGraphicsPipelines(Hi-Z)");
-    return pipeline;
 }
-
 void HiZOcclusion::createDisplayPipelines(VkRenderPass renderPass)
 {
     vkDestroyPipeline(device_, wallPipeline_, nullptr);
     vkDestroyPipeline(device_, displayPipeline_, nullptr);
     wallPipeline_ = displayPipeline_ = VK_NULL_HANDLE;
-    wallPipeline_ = createGraphics(kWallVertex, sizeof(kWallVertex), kWallFragment, sizeof(kWallFragment),
-                                   geometryLayout_, renderPass, false, true, true);
-    displayPipeline_ = createGraphics(kViewVertex, sizeof(kViewVertex), kViewFragment, sizeof(kViewFragment),
-                                      displayLayout_, renderPass, false, true, false);
+    vkutil::GraphicsPipelineSettings wall;
+    wall.vertex = {kWallVertex, sizeof(kWallVertex)};
+    wall.fragment = {kWallFragment, sizeof(kWallFragment)};
+    wall.layout = geometryLayout_;
+    wall.renderPass = renderPass;
+    wall.vertexAttributes = 0;
+    wallPipeline_ = vkutil::createGraphicsPipeline(device_, wall);
+
+    auto display = wall;
+    display.vertex = {kViewVertex, sizeof(kViewVertex)};
+    display.fragment = {kViewFragment, sizeof(kViewFragment)};
+    display.layout = displayLayout_;
+    display.depthTest = false;
+    displayPipeline_ = vkutil::createGraphicsPipeline(device_, display);
 }
 
 void HiZOcclusion::setScene(glm::vec4 centerRadius, glm::vec4 modelCenterRadius)
@@ -336,16 +227,7 @@ HiZOcclusion::Image HiZOcclusion::createImage(VkFormat format, VkImageUsageFlags
         check(vkCreateImage(device_, &info, nullptr, &image.handle), "vkCreateImage");
         VkMemoryRequirements requirements;
         vkGetImageMemoryRequirements(device_, image.handle, &requirements);
-        VkPhysicalDeviceMemoryProperties memory;
-        vkGetPhysicalDeviceMemoryProperties(gpu_, &memory);
-        uint32_t type = 0;
-        while (type < memory.memoryTypeCount && (!(requirements.memoryTypeBits & (1u << type)) ||
-               !(memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++type;
-        if (type == memory.memoryTypeCount) throw std::runtime_error("No device-local memory for Hi-Z.");
-        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        allocate.allocationSize = requirements.size;
-        allocate.memoryTypeIndex = type;
-        check(vkAllocateMemory(device_, &allocate, nullptr, &image.memory), "vkAllocateMemory");
+        image.memory = vkutil::allocateMemory(gpu_, device_, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(vkBindImageMemory(device_, image.handle, image.memory, 0), "vkBindImageMemory");
         image.view = createView(image.handle, format, aspect, 0, levels);
         return image;
@@ -452,7 +334,7 @@ void HiZOcclusion::resize(VkExtent2D extent)
 void HiZOcclusion::build(VkCommandBuffer commands, VkExtent2D extent, const CameraView& camera,
                         VkBuffer mesh, VkDeviceSize indexOffset, const GpuLodSelection& selection,
                         uint32_t maxDrawCount, bool wall, bool ground, float groundHeight,
-                        uint32_t fullIndexCount, bool buildPyramid, const TessellationSettings& tessellation)
+                        bool buildPyramid, const TessellationSettings& tessellation)
 {
     resize(extent);
     camera_ = camera;
@@ -468,29 +350,16 @@ void HiZOcclusion::build(VkCommandBuffer commands, VkExtent2D extent, const Came
     setViewport(commands, extent_);
     const bool tessellate = tessellation.enabled && tessellationDepthPipeline_;
     vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, tessellate ? tessellationDepthPipeline_ : depthPipeline_);
-    vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 0, sizeof(glm::mat4), &camera.viewProjection);
+    const MeshDrawConstants constants(camera.viewProjection, modelCenterRadius_, tessellation);
+    vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 0, sizeof(constants), &constants);
     const auto set = selection.descriptorSet();
     vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, geometryLayout_, 0, 1, &set, 0, nullptr);
-    if (tessellate) {
-        const glm::uvec4 options{0, uint32_t(std::clamp(tessellation.level, 1, 8)), 0, 0};
-        const auto deformation = tessellation.deformation(modelCenterRadius_.w);
-        const auto textureSettings = tessellation.textureSettings();
+    if (tessellate)
         vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, geometryLayout_, 2, 1, &heightSet_, 0, nullptr);
-        vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 112, sizeof(textureSettings), &textureSettings);
-        vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 64, sizeof(options), &options);
-        vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 80, sizeof(deformation), &deformation);
-        vkCmdPushConstants(commands, geometryLayout_, geometryStages_, 96, sizeof(modelCenterRadius_), &modelCenterRadius_);
-    }
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(commands, 0, 1, &mesh, &offset);
     vkCmdBindIndexBuffer(commands, mesh, indexOffset, VK_INDEX_TYPE_UINT32);
-    if (fullIndexCount) vkCmdDrawIndexed(commands, fullIndexCount, 1, 0, 0, 0);
-    for (uint32_t first = 0; !fullIndexCount && first < selection.commandCount();) {
-        const uint32_t count = std::min(maxDrawCount, selection.commandCount() - first);
-        vkCmdDrawIndexedIndirect(commands, selection.indirectBuffer(), VkDeviceSize(first) * sizeof(VkDrawIndexedIndirectCommand),
-                                  count, sizeof(VkDrawIndexedIndirectCommand));
-        first += count;
-    }
+    selection.draw(commands, maxDrawCount);
     if (wall) {
         vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wallDepthPipeline_);
         vkCmdPushConstants(commands, geometryLayout_, geometryStages_, sizeof(glm::mat4), sizeof(centerRadius_), &centerRadius_);

@@ -29,3 +29,4 @@ struct ClusterDataset {
 };
 
 ClusterDataset buildClusters(const MeshSource& mesh, uint32_t maxTrianglesPerCluster = 64);
+void buildClusterGroups(const MeshSource& mesh, ClusterDataset& dataset, uint32_t maxClustersPerGroup = 8);

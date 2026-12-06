@@ -22,7 +22,6 @@ public:
     void frameBounds(glm::vec3 center, float radius);
     void setSceneBounds(glm::vec3 center, float radius);
     void pan(float deltaX, float deltaY);
-    glm::mat4 viewProjection(float aspectRatio) const;
     CameraView view(float aspectRatio, float height) const;
 
 private:

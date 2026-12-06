@@ -1,3 +1,4 @@
+#include "VulkanHelpers.h"
 #include "GpuLodSelection.h"
 
 #include <glm/common.hpp>
@@ -11,6 +12,8 @@
 #include <string>
 
 namespace {
+
+using vkutil::check;
 
 constexpr uint32_t kNoParent = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t kSelectionShader[] = {
@@ -45,83 +48,6 @@ static_assert(sizeof(SelectionParams) == 112 && sizeof(VisibilityParams) == 16);
 static_assert(sizeof(LodStats) == 64 && sizeof(NodeWork) == 8);
 static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
 
-void check(VkResult result, const char* operation)
-{
-    if (result != VK_SUCCESS)
-        throw std::runtime_error(std::string(operation) + " failed (VkResult " + std::to_string(result) + ")");
-}
-
-}
-
-PackedLodScene packLodScene(const LodHierarchy& hierarchy)
-{
-    if (hierarchy.levels.empty() || hierarchy.levels.size() > 8 || hierarchy.nodes.empty())
-        throw std::invalid_argument("GPU LOD requires one to eight nonempty levels.");
-    PackedLodScene scene;
-    scene.levelCount = uint32_t(hierarchy.levels.size());
-    std::vector<uint32_t> clusterOffsets;
-    for (uint32_t levelId = 0; levelId < hierarchy.levels.size(); ++levelId) {
-        const auto& level = hierarchy.levels[levelId];
-        const auto limit = std::numeric_limits<uint32_t>::max();
-        if (level.mesh.vertices.size() > limit - scene.mesh.vertices.size() ||
-            level.dataset.indices.size() > limit - scene.mesh.indices.size() ||
-            level.dataset.clusters.size() > limit - scene.clusters.size())
-            throw std::overflow_error("Packed LOD scene exceeds 32-bit limits.");
-        const auto vertexOffset = uint32_t(scene.mesh.vertices.size());
-        const auto indexOffset = uint32_t(scene.mesh.indices.size());
-        clusterOffsets.push_back(uint32_t(scene.clusters.size()));
-        scene.mesh.vertices.insert(scene.mesh.vertices.end(), level.mesh.vertices.begin(), level.mesh.vertices.end());
-        for (uint32_t index : level.dataset.indices) {
-            if (index >= level.mesh.vertices.size()) throw std::invalid_argument("Invalid LOD vertex index.");
-            scene.mesh.indices.push_back(vertexOffset + index);
-        }
-        for (uint32_t id = 0; id < level.dataset.clusters.size(); ++id) {
-            const auto& cluster = level.dataset.clusters[id];
-            if (cluster.firstIndex > level.dataset.indices.size() || cluster.indexCount % 3 != 0 ||
-                cluster.indexCount > level.dataset.indices.size() - cluster.firstIndex)
-                throw std::invalid_argument("Invalid LOD cluster range.");
-            scene.clusters.push_back({{indexOffset + cluster.firstIndex, cluster.indexCount, kNoParent, levelId},
-                                      {id, cluster.groupId, 0, 0},
-                                      glm::vec4(cluster.boundsMin, 0), glm::vec4(cluster.boundsMax, 0)});
-        }
-    }
-    scene.nodes.resize(hierarchy.nodes.size());
-    for (uint32_t id = 0; id < hierarchy.nodes.size(); ++id) {
-        const auto& node = hierarchy.nodes[id];
-        if (node.level >= hierarchy.levels.size() || !std::isfinite(node.error) || node.error < 0)
-            throw std::invalid_argument("Invalid LOD node.");
-        const auto clusterCount = hierarchy.levels[node.level].dataset.clusters.size();
-        if (node.firstCluster > clusterCount || node.clusterCount == 0 ||
-            node.clusterCount > clusterCount - node.firstCluster)
-            throw std::invalid_argument("Invalid LOD node geometry range.");
-        const uint32_t first = clusterOffsets[node.level] + node.firstCluster;
-        scene.nodes[id] = {glm::vec4(node.boundsMin, node.error), glm::vec4(node.boundsMax, 0),
-                           {kNoParent, first, node.clusterCount, node.level}};
-        for (uint32_t c = 0; c < node.clusterCount; ++c) {
-            auto& owner = scene.clusters[first + c].geometry.z;
-            if (owner != kNoParent) throw std::invalid_argument("A cluster belongs to multiple LOD nodes.");
-            owner = id;
-        }
-    }
-    for (uint32_t id = 0; id < hierarchy.nodes.size(); ++id) {
-        for (uint32_t child : hierarchy.nodes[id].children) {
-            if (child >= id || hierarchy.nodes[child].level + 1 != hierarchy.nodes[id].level ||
-                scene.nodes[child].links.x != kNoParent)
-                throw std::invalid_argument("Invalid LOD parent relation.");
-            scene.nodes[child].links.x = id;
-        }
-    }
-    for (const auto& cluster : scene.clusters)
-        if (cluster.geometry.z == kNoParent) throw std::invalid_argument("A cluster has no LOD node.");
-    if (scene.mesh.vertices.empty() || scene.clusters.empty()) throw std::invalid_argument("Empty LOD geometry.");
-    glm::vec3 minimum = hierarchy.levels.front().mesh.vertices.front().position;
-    glm::vec3 maximum = minimum;
-    for (const auto& vertex : hierarchy.levels.front().mesh.vertices) {
-        minimum = glm::min(minimum, vertex.position);
-        maximum = glm::max(maximum, vertex.position);
-    }
-    scene.centerRadius = glm::vec4((minimum + maximum) * 0.5f, glm::length(maximum - minimum) * 0.5f);
-    return scene;
 }
 
 GpuLodSelection::~GpuLodSelection()
@@ -131,7 +57,7 @@ GpuLodSelection::~GpuLodSelection()
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
     if (ownsDescriptorLayout_) vkDestroyDescriptorSetLayout(device_, descriptorLayout_, nullptr);
-    for (auto& buffer : buffers_) destroyBuffer(buffer);
+    for (auto& buffer : buffers_) vkutil::destroyBuffer(device_, buffer);
 }
 
 VkDescriptorSetLayout GpuLodSelection::createDescriptorLayout(VkDevice device)
@@ -183,67 +109,7 @@ void GpuLodSelection::initialize(VkPhysicalDevice gpu, VkDevice device, VkDescri
     pipelineLayout.pushConstantRangeCount = 1;
     pipelineLayout.pPushConstantRanges = &range;
     check(vkCreatePipelineLayout(device_, &pipelineLayout, nullptr, &pipelineLayout_), "vkCreatePipelineLayout");
-    VkShaderModuleCreateInfo shaderInfo{};
-    shaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    shaderInfo.codeSize = sizeof(kSelectionShader);
-    shaderInfo.pCode = kSelectionShader;
-    VkShaderModule shader = VK_NULL_HANDLE;
-    check(vkCreateShaderModule(device_, &shaderInfo, nullptr, &shader), "vkCreateShaderModule");
-    VkComputePipelineCreateInfo pipeline{};
-    pipeline.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    pipeline.stage.module = shader;
-    pipeline.stage.pName = "main";
-    pipeline.layout = pipelineLayout_;
-    const auto result = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipeline_);
-    vkDestroyShaderModule(device_, shader, nullptr);
-    check(result, "vkCreateComputePipelines");
-}
-
-GpuLodSelection::Buffer GpuLodSelection::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage)
-{
-    Buffer buffer;
-    try {
-        VkBufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = size;
-        info.usage = usage;
-        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        check(vkCreateBuffer(device_, &info, nullptr, &buffer.handle), "vkCreateBuffer");
-        VkMemoryRequirements requirements{};
-        vkGetBufferMemoryRequirements(device_, buffer.handle, &requirements);
-        VkPhysicalDeviceMemoryProperties memory{};
-        vkGetPhysicalDeviceMemoryProperties(gpu_, &memory);
-        const auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        uint32_t type = memory.memoryTypeCount;
-        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-            if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) {
-                type = i;
-                break;
-            }
-        }
-        if (type == memory.memoryTypeCount) throw std::runtime_error("No host-visible coherent memory for LOD data.");
-        VkMemoryAllocateInfo allocation{};
-        allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocation.allocationSize = requirements.size;
-        allocation.memoryTypeIndex = type;
-        check(vkAllocateMemory(device_, &allocation, nullptr, &buffer.memory), "vkAllocateMemory");
-        check(vkBindBufferMemory(device_, buffer.handle, buffer.memory, 0), "vkBindBufferMemory");
-        check(vkMapMemory(device_, buffer.memory, 0, size, 0, &buffer.mapped), "vkMapMemory");
-        return buffer;
-    } catch (...) {
-        destroyBuffer(buffer);
-        throw;
-    }
-}
-
-void GpuLodSelection::destroyBuffer(Buffer& buffer)
-{
-    if (buffer.mapped) vkUnmapMemory(device_, buffer.memory);
-    vkDestroyBuffer(device_, buffer.handle, nullptr);
-    vkFreeMemory(device_, buffer.memory, nullptr);
-    buffer = {};
+    pipeline_ = vkutil::createComputePipeline(device_, kSelectionShader, sizeof(kSelectionShader), pipelineLayout_);
 }
 
 void GpuLodSelection::upload(const PackedLodScene& scene)
@@ -275,13 +141,17 @@ void GpuLodSelection::upload(const PackedLodScene& scene)
         if ((ranges[level].count + 63ull) / 64 > uint64_t(properties.limits.maxComputeWorkGroupCount[0]) * properties.limits.maxComputeWorkGroupCount[1])
             throw std::runtime_error("Hierarchy dispatch exceeds the device's group-count limit.");
     }
-    std::array<Buffer, 4> replacement{};
+    std::array<vkutil::Buffer, 4> replacement{};
     try {
-        replacement[0] = createBuffer(sizes[0], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        replacement[1] = createBuffer(sizes[1], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        replacement[2] = createBuffer(sizes[2], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        replacement[3] = createBuffer(sizes[3], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        replacement[0] = vkutil::createBuffer(gpu_, device_, sizes[0], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+        replacement[1] = vkutil::createBuffer(gpu_, device_, sizes[1], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+        replacement[2] = vkutil::createBuffer(gpu_, device_, sizes[2], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+        replacement[3] = vkutil::createBuffer(gpu_, device_, sizes[3], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
         std::memcpy(replacement[0].mapped, scene.nodes.data(), size_t(sizes[0]));
         std::memcpy(replacement[1].mapped, scene.clusters.data(), size_t(sizes[1]));
         std::memset(replacement[3].mapped, 0, sizeof(LodStats));
@@ -294,7 +164,7 @@ void GpuLodSelection::upload(const PackedLodScene& scene)
             }
         }
     } catch (...) {
-        for (auto& buffer : replacement) destroyBuffer(buffer);
+        for (auto& buffer : replacement) vkutil::destroyBuffer(device_, buffer);
         throw;
     }
     VkDescriptorBufferInfo infos[4]{};
@@ -309,7 +179,7 @@ void GpuLodSelection::upload(const PackedLodScene& scene)
         writes[i].pBufferInfo = &infos[i];
     }
     vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
-    for (auto& buffer : buffers_) destroyBuffer(buffer);
+    for (auto& buffer : buffers_) vkutil::destroyBuffer(device_, buffer);
     buffers_ = replacement;
     centerRadius_ = scene.modelCenterRadius.w > 0 ? scene.modelCenterRadius : scene.centerRadius;
     maxDispatchGroups_ = properties.limits.maxComputeWorkGroupCount[0];
@@ -394,4 +264,14 @@ void GpuLodSelection::record(VkCommandBuffer commands, const CameraView& camera,
 void GpuLodSelection::readStats()
 {
     if (buffers_[3].mapped) std::memcpy(&stats_, buffers_[3].mapped, sizeof(stats_));
+}
+
+void GpuLodSelection::draw(VkCommandBuffer commands, uint32_t maxDrawCount) const
+{
+    for (uint32_t first = 0; first < clusterCount_;) {
+        const uint32_t count = std::min(maxDrawCount, clusterCount_ - first);
+        vkCmdDrawIndexedIndirect(commands, buffers_[2].handle, VkDeviceSize(first) * sizeof(VkDrawIndexedIndirectCommand),
+                                 count, sizeof(VkDrawIndexedIndirectCommand));
+        first += count;
+    }
 }

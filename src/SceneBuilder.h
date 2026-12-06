@@ -4,11 +4,11 @@
 #include "SceneData.h"
 
 // ACR is the CPU-side source of truth for both imports and cached scenes.
-SceneData buildTeamScene(MeshSource mesh, float keepRatio, uint32_t maxLevels = 8);
-SceneData openTeamScene(const std::filesystem::path& path, uint32_t importLevels = 1);
+SceneData buildSceneLods(MeshSource mesh, float keepRatio, uint32_t maxLevels = 8);
+SceneData openScene(const std::filesystem::path& path, uint32_t importLevels = 1);
 // Both views use the validated partition and original indexing returned by these loaders.
-MeshSource teamSourceMesh(const SceneData& scene);
-PackedLodScene packTeamScene(const SceneData& scene);
+MeshSource sourceMesh(const SceneData& scene);
+PackedLodScene packScene(const SceneData& scene);
 
 struct SceneGrid {
     int count = 1;

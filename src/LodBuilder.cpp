@@ -1,6 +1,6 @@
+#include "ClusterBuilder.h"
 #include "LodBuilder.h"
 
-#include "ClusterGrouping.h"
 #include "MeshSimplifier.h"
 
 #include <glm/geometric.hpp>
@@ -137,7 +137,7 @@ LodHierarchy buildLodHierarchy(MeshSource mesh, float triangleRatio, uint32_t ma
     for (uint32_t id = 0; id < base.dataset.clusters.size(); ++id) {
         const auto& cluster = base.dataset.clusters[id];
         base.nodes.push_back(id);
-        hierarchy.nodes.push_back({0, id, 1, {}, cluster.boundsMin, cluster.boundsMax, 0.0f});
+        hierarchy.nodes.push_back({id, 1, {}, cluster.boundsMin, cluster.boundsMax, 0.0f});
     }
     hierarchy.levels.push_back(std::move(base));
 
@@ -165,9 +165,8 @@ LodHierarchy buildLodHierarchy(MeshSource mesh, float triangleRatio, uint32_t ma
             for (uint32_t id : groups[groupId]) childError = std::max(childError, hierarchy.nodes[id].error);
             const float error = childError + simplified.vertexError;
             next.nodes.push_back(static_cast<uint32_t>(hierarchy.nodes.size() + parents.size()));
-            parents.push_back({levelId, firstCluster, uint32_t(dataset.clusters.size()), groups[groupId],
+            parents.push_back({firstCluster, uint32_t(dataset.clusters.size()), groups[groupId],
                                group.boundsMin, group.boundsMax, error});
-            next.maxError = std::max(next.maxError, error);
         }
         if (next.dataset.indices.size() >= current.dataset.indices.size()) break;
         next.mesh.indices = next.dataset.indices;
@@ -175,6 +174,5 @@ LodHierarchy buildLodHierarchy(MeshSource mesh, float triangleRatio, uint32_t ma
         hierarchy.levels.push_back(std::move(next));
     }
     groupNodes(hierarchy.levels.back(), hierarchy.nodes);
-    hierarchy.roots = hierarchy.levels.back().nodes;
     return hierarchy;
 }

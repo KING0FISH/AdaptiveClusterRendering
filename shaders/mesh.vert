@@ -28,6 +28,15 @@ vec4 debugColor(uint id)
     return vec4(0.22 + 0.73 * rgb, 1.0);
 }
 
+vec4 lodColor(uint level)
+{
+    float t = float(level) / float(max(drawParams.options.z, 1u));
+    vec3 fine = vec3(0.92, 0.16, 0.10);
+    vec3 middle = vec3(0.96, 0.74, 0.08);
+    vec3 coarse = vec3(0.08, 0.62, 0.28);
+    return vec4(t < 0.5 ? mix(fine, middle, t * 2.0) : mix(middle, coarse, t * 2.0 - 1.0), 1.0);
+}
+
 void main()
 {
     ClusterInfo cluster = clusters[uint(gl_InstanceIndex)];
@@ -38,5 +47,6 @@ void main()
     surfaceUv = texcoord;
     uint mode = drawParams.options.x;
     uint id = mode == 1u ? cluster.colors.x : (mode == 2u ? cluster.colors.y : cluster.geometry.w);
-    surfaceColor = mode == 0u ? vec4(0.24, 0.54, 0.84, 1.0) : debugColor(id);
+    surfaceColor = mode == 0u ? vec4(0.24, 0.54, 0.84, 1.0)
+                 : mode == 3u ? lodColor(cluster.geometry.w) : debugColor(id);
 }

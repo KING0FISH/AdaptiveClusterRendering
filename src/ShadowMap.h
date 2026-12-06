@@ -41,9 +41,7 @@ private:
     VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
-    VkBuffer uniform_ = VK_NULL_HANDLE;
-    VkDeviceMemory memory_ = VK_NULL_HANDLE;
-    void* mapped_ = nullptr;
+    vkutil::Buffer uniform_;
     glm::vec4 centerRadius_{};
     glm::vec4 modelCenterRadius_{};
     float groundHeight_ = 0.0f;
