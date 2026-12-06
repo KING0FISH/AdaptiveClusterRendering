@@ -2,6 +2,7 @@
 #include <GLFW/glfw3.h>
 
 #include "MeshSource.h"
+#include "Measure.h"
 #include "SceneBuilder.h"
 #include "Viewer.h"
 
@@ -134,10 +135,13 @@ int main(int argc, char** argv)
     const std::filesystem::path argument = argc == 2 ? std::filesystem::path(argv[1]) : std::filesystem::path{};
     const bool checkEnvironment = argument == "--check-environment";
     const bool useCube = argument == "--cube";
+    const bool measurePart2 = (argc == 3 || (argc == 4 && std::filesystem::path(argv[3]) == "--frames-only"))
+        && std::filesystem::path(argv[1]) == "--measure-part2";
     const bool loadFile = argc == 2 && !argument.empty() && argument.u8string().front() != '-';
-    if (argc != 1 && !checkEnvironment && !useCube && !loadFile) {
+    if (argc != 1 && !checkEnvironment && !useCube && !loadFile && !measurePart2) {
         std::cerr << "Usage: AdaptiveClusterRendering [model.obj|model.gltf|model.glb|scene.acr | "
-                     "--save-acr input output.acr | --cube | --check-environment]\n";
+                     "--save-acr input output.acr | --measure-part2 output-directory [--frames-only] | "
+                     "--cube | --check-environment]\n";
         return 1;
     }
 
@@ -163,7 +167,9 @@ int main(int argc, char** argv)
     } else {
         try {
             const auto assets = std::filesystem::absolute(argv[0]).parent_path() / "assets";
-            if (useCube) {
+            if (measurePart2) {
+                measurePart2Scenes(assets, argv[2], argc == 4);
+            } else if (useCube) {
                 exitCode = runViewer(buildSceneLods(makeCube(), 0.5f, 1), "Cube", assets);
             } else {
                 const auto path = loadFile ? argument : assets / "armadillo.acr";

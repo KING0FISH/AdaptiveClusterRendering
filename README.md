@@ -80,6 +80,8 @@ The left view uses full-detail input; the right selects input geometry with LOD 
 
 ![LOD and visibility before tessellation](img/Iceland_Tessellation_LOD_Visibility.gif)
 
+On an RTX 4070 Laptop GPU, the six-level Iceland terrain was ready to draw in 116 ms from ACR and 653 ms from OBJ, with identical rendered pixels. The Part 2 measurements also show how the same 128-triangle mesh gains surface relief and stays visible at the screen edge. [Demos, timings and reproduction steps](benchmarks/part2/README.md)
+
 ### Shadows
 
 The shadow pass uses its own LOD selection and light frustum culling. The main view shows the resulting shadows; the upper inset shows the shadow map and the lower inset shows the selected shadow casters.

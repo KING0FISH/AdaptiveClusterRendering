@@ -65,6 +65,7 @@ source_group("Shaders" FILES ${SHADER_SOURCES})
 source_group("Shaders\\Generated" REGULAR_EXPRESSION "[.]inc$")
 
 add_executable(AdaptiveClusterRendering
+    benchmarks/part2/Measure.cpp
     src/ClusterBuilder.cpp
     src/GpuLodSelection.cpp
     src/HeightMap.cpp
@@ -86,7 +87,7 @@ add_executable(AdaptiveClusterRendering
     ${SHADER_SOURCES}
     ${COMPILED_SHADERS}
 )
-target_include_directories(AdaptiveClusterRendering PRIVATE src "${SHADER_OUTPUT_DIR}")
+target_include_directories(AdaptiveClusterRendering PRIVATE src benchmarks/part2 "${SHADER_OUTPUT_DIR}")
 target_compile_features(AdaptiveClusterRendering PRIVATE cxx_std_17)
 set_target_properties(AdaptiveClusterRendering PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_definitions(AdaptiveClusterRendering PRIVATE GLFW_INCLUDE_NONE TINYGLTF3_ENABLE_FS)

@@ -1,0 +1,6 @@
+GPU: NVIDIA GeForce RTX 4070 Laptop GPU
+Framebuffer: 960 x 640
+Pass: six-level Iceland OBJ, verified save and shipped ACR data match
+Pass: same-view OBJ/ACR counters, fixed-input surface counts and displaced screen-edge visibility
+Storage: one warm-up pair, eight measured pairs with alternating order
+Surface: 12 warm-up and 60 timed frames per mode, rotating mode order

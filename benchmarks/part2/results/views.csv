@@ -1,0 +1,9 @@
+frame,view,clusters,input_triangles,output_triangles
+0,Iceland_OBJ,395,19931,478344
+1,Iceland_ACR,395,19931,478344
+2,L1_flat,2,128,128
+3,L4_flat,2,128,3072
+4,L4_raised,2,128,3072
+5,edge_flat_culled,0,0,0
+6,edge_raised_unculled,2,128,12288
+7,edge_raised_culled,2,128,12288
