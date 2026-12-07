@@ -22,6 +22,8 @@ This project is a renderer written in C++ and Vulkan. We implemented cluster-bas
 
 ## Presentations
 
+Download the PPTX files and view them in PowerPoint Slide Show mode to see the animated GIFs.
+
 - [Pitch](presentation/CIS5650_Pitch.pptx)
 - [Milestone 1](presentation/CIS5650_Milestone1.pptx)
 - [Milestone 2](presentation/CIS5650_Milestone2.pptx)
@@ -61,6 +63,8 @@ Camera controls:
 Rendering options are available in the Scene, LOD, Surface, Shadows and Stats tabs.
 
 ## Feature Demos
+
+The demos below are animated GIFs and may take a moment to load.
 
 ### Distance and Local LOD
 
